@@ -311,11 +311,7 @@ fn read_one(conn: &Connection, db_path: &Path, id: &str, via_mail: bool) -> Resu
             .mailbox_path
             .as_deref()
             .context("message has no mailbox path for --via-mail")?;
-        let header = message
-            .message_id_header
-            .as_deref()
-            .context("message has no RFC Message-ID for --via-mail")?;
-        let source = read_via_mail(&OsascriptRunner, account, mailbox_path, header)?;
+        let source = read_via_mail(&OsascriptRunner, account, mailbox_path, message.id)?;
         let parsed = parse_rfc822(source.as_bytes())?;
         return Ok(merge_read(message, parsed, "osascript", None));
     }

@@ -63,7 +63,7 @@ on processArgs(argv)
             set rowId to item idx of argv
             set mid to item (idx + 1) of argv
             set idx to idx + 2
-            set theMsg to my findMessage(mb, mid)
+            set theMsg to my findMessage(mb, rowId)
             if theMsg is missing value then
               set outText to outText & "failed " & rowId & " not found in Mail" & linefeed
             else if actionName is "trash" and my isTrashMailbox(mb) then
@@ -122,34 +122,21 @@ on findAccount(hint)
   tell application "Mail"
     repeat with acc in accounts
       try
-        if name of acc is hint then return acc
+        if my ciEqual(id of acc as text, hint) then return acc
       end try
       try
-        if (user name of acc) is hint then return acc
+        if my ciEqual(name of acc, hint) then return acc
+      end try
+      try
+        if my ciEqual(user name of acc, hint) then return acc
       end try
       try
         set addrs to email addresses of acc
         repeat with addr in addrs
-          if (addr as text) is hint then return acc
+          if my ciEqual(addr as text, hint) then return acc
         end repeat
       end try
     end repeat
-    ignoring case
-      repeat with acc in accounts
-        try
-          if name of acc is hint then return acc
-        end try
-        try
-          if (user name of acc) is hint then return acc
-        end try
-        try
-          set addrs to email addresses of acc
-          repeat with addr in addrs
-            if (addr as text) is hint then return acc
-          end repeat
-        end try
-      end repeat
-    end ignoring
   end tell
   return missing value
 end findAccount
@@ -219,11 +206,13 @@ on childMailbox(boxes, wanted)
   return missing value
 end childMailbox
 
-on findMessage(mb, mid)
+on findMessage(mb, msgId)
   tell application "Mail"
     try
-      set hits to (every message of mb whose message id is mid)
-      if (count of hits) is 1 then return item 1 of hits
+      return first message of mb whose id is (msgId as integer)
+    end try
+    try
+      return first message of mb whose id is msgId
     end try
   end tell
   return missing value
@@ -255,13 +244,13 @@ pub const MAIL_READ_SCRIPT: &str = r#"on run argv
     if (count of argv) < 3 then error "missing arguments"
     set accHint to item 1 of argv
     set mbPath to item 2 of argv
-    set mid to item 3 of argv
+    set rowId to item 3 of argv
     tell application "Mail"
       set acc to my findAccount(accHint)
       if acc is missing value then error "account not found"
       set mb to my mailboxFromPath(acc, mbPath)
       if mb is missing value then error "mailbox not found"
-      set theMsg to my findMessage(mb, mid)
+      set theMsg to my findMessage(mb, rowId)
       if theMsg is missing value then error "message not found"
       set src to ""
       try
@@ -282,22 +271,23 @@ end ciEqual
 on findAccount(hint)
   if hint is "" then return missing value
   tell application "Mail"
-    ignoring case
-      repeat with acc in accounts
-        try
-          if name of acc is hint then return acc
-        end try
-        try
-          if (user name of acc) is hint then return acc
-        end try
-        try
-          set addrs to email addresses of acc
-          repeat with addr in addrs
-            if (addr as text) is hint then return acc
-          end repeat
-        end try
-      end repeat
-    end ignoring
+    repeat with acc in accounts
+      try
+        if my ciEqual(id of acc as text, hint) then return acc
+      end try
+      try
+        if my ciEqual(name of acc, hint) then return acc
+      end try
+      try
+        if my ciEqual(user name of acc, hint) then return acc
+      end try
+      try
+        set addrs to email addresses of acc
+        repeat with addr in addrs
+          if my ciEqual(addr as text, hint) then return acc
+        end repeat
+      end try
+    end repeat
   end tell
   return missing value
 end findAccount
@@ -347,11 +337,13 @@ on childMailbox(boxes, wanted)
   return missing value
 end childMailbox
 
-on findMessage(mb, mid)
+on findMessage(mb, msgId)
   tell application "Mail"
     try
-      set hits to (every message of mb whose message id is mid)
-      if (count of hits) is 1 then return item 1 of hits
+      return first message of mb whose id is (msgId as integer)
+    end try
+    try
+      return first message of mb whose id is msgId
     end try
   end tell
   return missing value
@@ -725,15 +717,15 @@ pub fn read_via_mail<R: ScriptRunner>(
     runner: &R,
     account: &str,
     mailbox_path: &str,
-    message_id_header: &str,
+    rowid: i64,
 ) -> Result<String> {
-    let mid = header_variants(message_id_header)
-        .into_iter()
-        .find(|v| v.starts_with('<'))
-        .unwrap_or_else(|| message_id_header.to_string());
     let source = runner.run(
         MAIL_READ_SCRIPT,
-        &[account.to_string(), mailbox_path.to_string(), mid],
+        &[
+            account.to_string(),
+            mailbox_path.to_string(),
+            rowid.to_string(),
+        ],
     )?;
     if source.trim().is_empty() {
         bail!("Mail.app returned no RFC 822 source");
@@ -782,6 +774,12 @@ mod tests {
         assert!(MAIL_ACTION_SCRIPT.contains("with timeout of 3600 seconds"));
         assert!(!MAIL_ACTION_SCRIPT.contains("delete theMsg"));
         assert!(MAIL_ACTION_SCRIPT.contains("junk mail status of theMsg to true"));
+        assert!(MAIL_ACTION_SCRIPT.contains("id of acc as text"));
+        assert!(MAIL_ACTION_SCRIPT.contains("first message of mb whose id is"));
+        assert!(!MAIL_ACTION_SCRIPT.contains("whose message id is"));
+        assert!(MAIL_READ_SCRIPT.contains("id of acc as text"));
+        assert!(MAIL_READ_SCRIPT.contains("first message of mb whose id is"));
+        assert!(!MAIL_READ_SCRIPT.contains("whose message id is"));
         assert!(!MAIL_ACTION_SCRIPT.contains("news@deals.example"));
     }
 
