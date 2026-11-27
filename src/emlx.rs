@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use mailparse::{parse_mail, MailHeaderMap};
+use mailparse::{parse_mail, MailHeaderMap, ParsedMail};
 use serde::Serialize;
 
 use crate::db::Message;
@@ -25,8 +25,8 @@ pub struct ReadMessage {
     pub path: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ParsedMail {
+#[derive(Debug, Clone, Default)]
+pub struct ParsedMailData {
     pub subject: Option<String>,
     pub sender_name: Option<String>,
     pub sender_address: Option<String>,
@@ -38,14 +38,13 @@ pub struct ParsedMail {
     pub body_truncated: bool,
 }
 
-pub fn parse_emlx_file(path: &Path) -> Result<ParsedMail> {
+pub fn parse_emlx_file(path: &Path) -> Result<ParsedMailData> {
     let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     parse_emlx(&bytes)
 }
 
-pub fn parse_emlx(bytes: &[u8]) -> Result<ParsedMail> {
-    let rfc822 = extract_rfc822(bytes)?;
-    parse_rfc822(&rfc822)
+pub fn parse_emlx(bytes: &[u8]) -> Result<ParsedMailData> {
+    parse_rfc822(&extract_rfc822(bytes)?)
 }
 
 pub fn extract_rfc822(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -61,36 +60,30 @@ pub fn extract_rfc822(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
-pub fn parse_rfc822(bytes: &[u8]) -> Result<ParsedMail> {
+pub fn parse_rfc822(bytes: &[u8]) -> Result<ParsedMailData> {
     let mail = parse_mail(bytes).context("failed to parse RFC 822 message")?;
-    let headers = &mail.headers;
-    let subject = headers.get_first_value("Subject");
+    let headers = mail.headers.as_slice();
     let (sender_name, sender_address) = parse_from(headers.get_first_value("From").as_deref());
-    let date = headers.get_first_value("Date");
-    let message_id_header = headers.get_first_value("Message-ID");
-    let list_unsubscribe = joined_header(headers.as_slice(), "List-Unsubscribe");
-    let list_unsubscribe_post = joined_header(headers.as_slice(), "List-Unsubscribe-Post");
     let (body, body_truncated) = extract_body(&mail);
-    Ok(ParsedMail {
-        subject,
+    Ok(ParsedMailData {
+        subject: headers.get_first_value("Subject"),
         sender_name,
         sender_address,
-        date,
-        message_id_header,
-        list_unsubscribe,
-        list_unsubscribe_post,
+        date: headers.get_first_value("Date"),
+        message_id_header: headers.get_first_value("Message-ID"),
+        list_unsubscribe: filter_unsubscribe(joined_header(headers, "List-Unsubscribe").as_deref()),
+        list_unsubscribe_post: joined_header(headers, "List-Unsubscribe-Post"),
         body,
         body_truncated,
     })
 }
 
 pub fn merge_read(
-    message: Message,
-    parsed: ParsedMail,
+    mut message: Message,
+    parsed: ParsedMailData,
     source: &str,
     path: Option<&Path>,
 ) -> ReadMessage {
-    let mut message = message;
     if message.subject.is_empty() {
         if let Some(subject) = &parsed.subject {
             message.subject = subject.clone();
@@ -116,12 +109,30 @@ pub fn merge_read(
     }
 }
 
-fn joined_header(headers: &(impl mailparse::MailHeaderMap + ?Sized), name: &str) -> Option<String> {
+fn joined_header(headers: &(impl MailHeaderMap + ?Sized), name: &str) -> Option<String> {
     let values = headers.get_all_values(name);
     if values.is_empty() {
         None
     } else {
         Some(values.join(" "))
+    }
+}
+
+pub fn filter_unsubscribe(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let mut kept = Vec::new();
+    for token in value.split(',') {
+        let token = token.trim().trim_matches(['<', '>', '"']).trim();
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("https:") || lower.starts_with("http:") || lower.starts_with("mailto:")
+        {
+            kept.push(token.to_string());
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(", "))
     }
 }
 
@@ -160,12 +171,15 @@ fn parse_from(from: Option<&str>) -> (Option<String>, Option<String>) {
     (None, Some(from.trim().to_string()))
 }
 
-fn extract_body(mail: &mailparse::ParsedMail<'_>) -> (Option<String>, bool) {
+fn extract_body(mail: &ParsedMail<'_>) -> (Option<String>, bool) {
     if let Some(text) = first_part(mail, "text/plain") {
         return truncate(&text);
     }
     if let Some(html) = first_part(mail, "text/html") {
         return truncate(&strip_html(&html));
+    }
+    if is_attachment(mail) {
+        return (None, false);
     }
     match mail.get_body() {
         Ok(body) if !body.trim().is_empty() => truncate(&body),
@@ -173,8 +187,8 @@ fn extract_body(mail: &mailparse::ParsedMail<'_>) -> (Option<String>, bool) {
     }
 }
 
-fn first_part(mail: &mailparse::ParsedMail<'_>, ctype: &str) -> Option<String> {
-    if mail.ctype.mimetype.eq_ignore_ascii_case(ctype) {
+fn first_part(mail: &ParsedMail<'_>, ctype: &str) -> Option<String> {
+    if !is_attachment(mail) && mail.ctype.mimetype.eq_ignore_ascii_case(ctype) {
         if let Ok(body) = mail.get_body() {
             if !body.trim().is_empty() {
                 return Some(body);
@@ -187,6 +201,10 @@ fn first_part(mail: &mailparse::ParsedMail<'_>, ctype: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_attachment(mail: &ParsedMail<'_>) -> bool {
+    mail.get_content_disposition().disposition == mailparse::DispositionType::Attachment
 }
 
 fn truncate(text: &str) -> (Option<String>, bool) {
@@ -203,48 +221,94 @@ fn truncate(text: &str) -> (Option<String>, bool) {
 }
 
 fn strip_html(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let mut out = String::with_capacity(html.len());
-    let mut i = 0;
+    let stripped = drop_blocks(&drop_blocks(html, "script"), "style");
+    let stripped = drop_blocks(&stripped, "head");
+    let mut out = String::with_capacity(stripped.len());
     let mut in_tag = false;
-    while i < html.len() {
-        if lower[i..].starts_with("<script") {
-            if let Some(rel) = lower[i..].find("</script") {
-                if let Some(gt) = html[i + rel..].find('>') {
-                    i = i + rel + gt + 1;
-                    in_tag = false;
-                    continue;
-                }
-            }
-            break;
-        }
-        let ch = html[i..].chars().next().unwrap();
+    for ch in stripped.chars() {
         if ch == '<' {
             in_tag = true;
-            i += ch.len_utf8();
             continue;
         }
         if ch == '>' && in_tag {
             in_tag = false;
-            i += 1;
             continue;
         }
         if !in_tag {
             out.push(ch);
         }
-        i += ch.len_utf8();
     }
-    collapse_ws(&html_entities(&out))
+    collapse_ws(&decode_entities(&out))
 }
 
-fn html_entities(input: &str) -> String {
-    input
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
+fn drop_blocks(input: &str, tag: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}");
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if let Some(rel) = lower[i..].find(&open) {
+            let start = i + rel;
+            out.push_str(&input[i..start]);
+            let after_open = start + open.len();
+            if let Some(close_rel) = lower[after_open..].find(&close) {
+                let close_at = after_open + close_rel;
+                if let Some(gt) = input[close_at..].find('>') {
+                    i = close_at + gt + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        out.push_str(&input[i..]);
+        break;
+    }
+    out
+}
+
+fn decode_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find(';') {
+            let entity = &after[..end];
+            if let Some(ch) = decode_entity(entity) {
+                out.push(ch);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "nbsp" => Some('\u{00A0}'),
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        other => {
+            if let Some(hex) = other
+                .strip_prefix("#x")
+                .or_else(|| other.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(num) = other.strip_prefix('#') {
+                num.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn collapse_ws(input: &str) -> String {
@@ -274,7 +338,7 @@ mod tests {
             "Subject: Hello world\r\n",
             "Message-ID: <abc123@example.com>\r\n",
             "Date: Tue, 25 Nov 2025 12:00:00 +0000\r\n",
-            "List-Unsubscribe: <mailto:unsub@example.com>, <https://example.com/unsub>\r\n",
+            "List-Unsubscribe: <mailto:unsub@example.com>, <https://example.com/unsub>, <ftp://bad.example/x>\r\n",
             "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
             "MIME-Version: 1.0\r\n",
             "Content-Type: multipart/alternative; boundary=\"BOUND\"\r\n",
@@ -309,7 +373,7 @@ mod tests {
         );
         assert_eq!(
             parsed.list_unsubscribe.as_deref(),
-            Some("<mailto:unsub@example.com>, <https://example.com/unsub>")
+            Some("mailto:unsub@example.com, https://example.com/unsub")
         );
         assert_eq!(
             parsed.list_unsubscribe_post.as_deref(),
@@ -320,16 +384,51 @@ mod tests {
     }
 
     #[test]
-    fn strips_html_when_no_plain_part() {
+    fn strips_style_head_entities_and_unclosed_script() {
         let rfc = concat!(
             "From: bob@example.com\r\n",
             "Subject: HTML only\r\n",
             "Content-Type: text/html; charset=utf-8\r\n",
             "\r\n",
-            "<html><script>ignored()</script><p>Hello&nbsp;world</p></html>\r\n",
+            "<html><head><title>Ignore</title><style>body{color:red}</style></head>",
+            "<script>ignored()",
         );
         let parsed = parse_rfc822(rfc.as_bytes()).unwrap();
-        assert_eq!(parsed.body.as_deref(), Some("Hello world"));
+        assert!(parsed.body.is_none() || !parsed.body.unwrap().contains("ignored"));
+
+        let rfc = concat!(
+            "From: bob@example.com\r\n",
+            "Subject: HTML only\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<html><head><style>p{}</style></head>",
+            "<script>ignored()</script><p>Hello&nbsp;world &#233; &#xE9;</p></html>\r\n",
+        );
+        let parsed = parse_rfc822(rfc.as_bytes()).unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("Hello world é é"));
+    }
+
+    #[test]
+    fn skips_attachment_parts() {
+        let rfc = concat!(
+            "From: a@b.com\r\n",
+            "Subject: files\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"BOUND\"\r\n",
+            "\r\n",
+            "--BOUND\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Disposition: attachment; filename=\"note.txt\"\r\n",
+            "\r\n",
+            "SECRET ATTACHMENT\r\n",
+            "--BOUND\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Visible body\r\n",
+            "--BOUND--\r\n",
+        );
+        let parsed = parse_rfc822(rfc.as_bytes()).unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("Visible body"));
     }
 
     #[test]
@@ -340,5 +439,14 @@ mod tests {
         bytes.extend_from_slice(b"NOT-PART-OF-MESSAGE");
         let extracted = extract_rfc822(&bytes).unwrap();
         assert_eq!(extracted, rfc);
+    }
+
+    #[test]
+    fn rejects_non_web_unsubscribe_schemes() {
+        assert_eq!(
+            filter_unsubscribe(Some("<ftp://x>, <https://ok.example/u>")),
+            Some("https://ok.example/u".into())
+        );
+        assert_eq!(filter_unsubscribe(Some("<javascript:alert(1)>")), None);
     }
 }

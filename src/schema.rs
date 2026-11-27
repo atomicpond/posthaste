@@ -1,7 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
-use rusqlite::Connection;
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection};
+
+const INSPECTED_TABLES: &[&str] = &[
+    "messages",
+    "subjects",
+    "addresses",
+    "mailboxes",
+    "message_global_data",
+];
 
 #[derive(Debug, Clone)]
 pub struct Schema {
@@ -15,20 +23,25 @@ impl Schema {
         let mut stmt = conn.prepare(
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
         )?;
-        let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for name in names {
+        for name in stmt.query_map([], |row| row.get::<_, String>(0))? {
             tables.insert(name?);
+        }
+        if !tables.contains("messages") {
+            bail!("Envelope Index is missing a messages table");
         }
 
         let mut columns = HashMap::new();
-        for table in &tables {
+        let mut pragma = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        for table in INSPECTED_TABLES {
+            if !tables.contains(*table) {
+                continue;
+            }
             let mut cols = HashSet::new();
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let rows = pragma.query_map(params![table], |row| row.get::<_, String>(0))?;
             for col in rows {
                 cols.insert(col?);
             }
-            columns.insert(table.clone(), cols);
+            columns.insert((*table).to_string(), cols);
         }
 
         Ok(Self { tables, columns })
@@ -45,26 +58,42 @@ impl Schema {
             .unwrap_or(false)
     }
 
-    pub fn flag_expr(&self, column: &str, flag_bit: i64) -> String {
-        if self.has_column("messages", column) {
-            format!("COALESCE(m.{column}, 0)")
-        } else if self.has_column("messages", "flags") {
-            format!("((COALESCE(m.flags, 0) & {flag_bit}) != 0)")
+    pub fn require_column(&self, table: &str, column: &str) -> Result<()> {
+        if self.has_column(table, column) {
+            Ok(())
         } else {
-            "0".to_string()
+            bail!("Envelope Index is missing {table}.{column}")
         }
     }
 
-    pub fn read_expr(&self) -> String {
-        self.flag_expr("read", 1)
+    pub fn deleted_expr(&self) -> Result<String> {
+        if self.has_column("messages", "deleted") {
+            Ok("COALESCE(m.deleted, 0)".to_string())
+        } else if self.has_column("messages", "flags") {
+            Ok("((COALESCE(m.flags, 0) & 2) != 0)".to_string())
+        } else {
+            bail!("Envelope Index has no messages.deleted column or flags bitmask")
+        }
     }
 
-    pub fn flagged_expr(&self) -> String {
-        self.flag_expr("flagged", 16)
+    pub fn read_expr(&self) -> Result<String> {
+        if self.has_column("messages", "read") {
+            Ok("COALESCE(m.read, 0)".to_string())
+        } else if self.has_column("messages", "flags") {
+            Ok("((COALESCE(m.flags, 0) & 1) != 0)".to_string())
+        } else {
+            bail!("Envelope Index has no messages.read column or flags bitmask")
+        }
     }
 
-    pub fn deleted_expr(&self) -> String {
-        self.flag_expr("deleted", 2)
+    pub fn flagged_expr(&self) -> Result<String> {
+        if self.has_column("messages", "flagged") {
+            Ok("COALESCE(m.flagged, 0)".to_string())
+        } else if self.has_column("messages", "flags") {
+            Ok("((COALESCE(m.flags, 0) & 16) != 0)".to_string())
+        } else {
+            bail!("Envelope Index has no messages.flagged column or flags bitmask")
+        }
     }
 
     pub fn date_expr(&self) -> &'static str {
@@ -75,7 +104,7 @@ impl Schema {
         } else if self.has_column("messages", "display_date") {
             "m.display_date"
         } else {
-            "0"
+            "NULL"
         }
     }
 
@@ -88,7 +117,7 @@ impl Schema {
         if self.has_table("subjects") && self.has_column("messages", "subject") {
             format!("({prefix} || COALESCE(s.subject, ''))")
         } else if self.has_column("messages", "subject") {
-            format!("({prefix} || COALESCE(m.subject, ''))")
+            format!("({prefix} || COALESCE(CAST(m.subject AS TEXT), ''))")
         } else {
             "''".to_string()
         }
@@ -124,11 +153,6 @@ impl Schema {
             && self.has_column("message_global_data", "message_id_header")
         {
             "LEFT JOIN message_global_data g ON m.global_message_id = g.ROWID"
-        } else if self.has_table("message_global_data")
-            && self.has_column("message_global_data", "message_id_header")
-            && self.has_column("message_global_data", "message_id")
-        {
-            "LEFT JOIN message_global_data g ON g.message_id = m.ROWID"
         } else {
             ""
         }
@@ -137,6 +161,7 @@ impl Schema {
     pub fn message_id_header_expr(&self) -> &'static str {
         if self.has_table("message_global_data")
             && self.has_column("message_global_data", "message_id_header")
+            && !self.global_data_join().is_empty()
         {
             "g.message_id_header"
         } else {
@@ -187,11 +212,11 @@ impl Schema {
         }
     }
 
-    pub fn mailbox_total_expr(&self) -> String {
+    pub fn mailbox_total_expr(&self) -> &'static str {
         if self.has_column("mailboxes", "total_count") {
-            "COALESCE(mb.total_count, 0)".to_string()
+            "COALESCE(mb.total_count, 0)"
         } else {
-            "0".to_string()
+            "0"
         }
     }
 
@@ -208,6 +233,51 @@ impl Schema {
             "0".to_string()
         }
     }
+
+    pub fn message_select(&self) -> Result<String> {
+        let _ = self.deleted_expr()?;
+        let _ = self.read_expr()?;
+        let _ = self.flagged_expr()?;
+        Ok(format!(
+            "SELECT
+                m.ROWID,
+                {subject},
+                {sender_name},
+                {sender_address},
+                {date},
+                {mailbox},
+                {read},
+                {flagged},
+                {deleted},
+                {remote_id},
+                {message_id},
+                {message_id_header}
+             FROM messages m
+             {subject_join}
+             {sender_join}
+             {mailbox_join}
+             {global_join}",
+            subject = self.subject_select(),
+            sender_name = self.sender_name_expr(),
+            sender_address = self.sender_address_expr(),
+            date = self.date_expr(),
+            mailbox = self.mailbox_url_expr(),
+            read = self.read_expr()?,
+            flagged = self.flagged_expr()?,
+            deleted = self.deleted_expr()?,
+            remote_id = self.remote_id_expr(),
+            message_id = self.message_id_expr(),
+            message_id_header = self.message_id_header_expr(),
+            subject_join = self.subject_join(),
+            sender_join = self.sender_join(),
+            mailbox_join = self.mailbox_join(),
+            global_join = self.global_data_join(),
+        ))
+    }
+}
+
+pub fn require_messages(conn: &Connection) -> Result<Schema> {
+    Schema::inspect(conn).context("failed to inspect Envelope Index schema")
 }
 
 pub fn like_contains(value: &str) -> String {
@@ -223,9 +293,7 @@ pub fn format_timestamp(secs: Option<i64>) -> Option<String> {
     if secs <= 0 {
         return None;
     }
-    let unix = if secs < 1_000_000_000 {
-        secs + 978_307_200
-    } else if secs > 100_000_000_000 {
+    let unix = if secs > 100_000_000_000 {
         secs / 1_000
     } else {
         secs
@@ -264,14 +332,6 @@ pub fn header_variants(header: &str) -> Vec<String> {
     variants
 }
 
-pub fn require_messages(conn: &Connection) -> Result<Schema> {
-    let schema = Schema::inspect(conn).context("failed to inspect Envelope Index schema")?;
-    if !schema.has_table("messages") {
-        anyhow::bail!("Envelope Index is missing a messages table");
-    }
-    Ok(schema)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,14 +342,13 @@ mod tests {
     }
 
     #[test]
-    fn formats_unix_and_apple_epochs() {
+    fn formats_unix_and_millis() {
         assert_eq!(
             format_timestamp(Some(1_735_689_600)).as_deref(),
             Some("2025-01-01T00:00:00Z")
         );
-        let apple = 1_735_689_600 - 978_307_200;
         assert_eq!(
-            format_timestamp(Some(apple)).as_deref(),
+            format_timestamp(Some(1_735_689_600_000)).as_deref(),
             Some("2025-01-01T00:00:00Z")
         );
         assert_eq!(format_timestamp(Some(0)), None);

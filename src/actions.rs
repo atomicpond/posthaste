@@ -5,180 +5,357 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::db::{messages_for_write, Message};
+use crate::db::{
+    messages_for_write, resolve_move_destination, skip_reason, Message, ResolvedDestination,
+};
+use crate::paths::{envelope_version_root, find_emlx};
+use crate::schema::header_variants;
+
+pub const APPLY_BATCH_SIZE: usize = 100;
+pub const DEFAULT_MAX: usize = 500;
 
 pub const MAIL_ACTION_SCRIPT: &str = r#"on run argv
-  if (count of argv) < 4 then error "missing arguments"
-  set actionName to item 1 of argv
-  set modeName to item 2 of argv
-  set destName to item 3 of argv
-  set mailboxFilter to item 4 of argv
-
-  tell application "Mail"
-    set targets to {}
-    if modeName is "id" then
-      repeat with i from 5 to (count of argv)
-        set mid to item i of argv
-        set hits to my findByMessageId(mid, mailboxFilter)
-        repeat with theMsg in hits
-          set end of targets to theMsg
-        end repeat
-      end repeat
-    else if modeName is "sender" then
-      if (count of argv) < 5 then error "missing sender"
-      set senderNeedle to item 5 of argv
-      set targets to my findBySender(senderNeedle, mailboxFilter)
-    else
-      error "unknown mode"
-    end if
-
-    set changedCount to 0
-    repeat with theMsg in targets
-      try
-        if actionName is "mark-read" then
-          set read status of theMsg to true
-        else if actionName is "mark-unread" then
-          set read status of theMsg to false
-        else if actionName is "trash" then
-          delete theMsg
-        else if actionName is "junk" then
-          set acc to account of mailbox of theMsg
-          move theMsg to (junk mailbox of acc)
-        else if actionName is "move" then
-          set destBox to my findDestMailbox(destName, theMsg)
-          if destBox is not missing value then
-            move theMsg to destBox
-          else
-            error "destination mailbox not found"
-          end if
-        else
-          error "unknown action"
-        end if
-        set changedCount to changedCount + 1
-      end try
-    end repeat
-    return (changedCount as text) & " " & ((count of targets) as text)
-  end tell
+  with timeout of 3600 seconds
+    return my processArgs(argv)
+  end timeout
 end run
 
-on mailboxMatches(mb, mailboxFilter)
-  if mailboxFilter is "-" then return true
+on processArgs(argv)
+  if (count of argv) < 4 then error "missing arguments"
+  set actionName to item 1 of argv
+  set destAccount to item 2 of argv
+  set destMailbox to item 3 of argv
+  set groupCount to (item 4 of argv) as integer
+  set idx to 5
+  set outText to ""
   tell application "Mail"
-    try
-      if name of mb contains mailboxFilter then return true
-    end try
-    try
-      if (mb as text) contains mailboxFilter then return true
-    end try
-  end tell
-  return false
-end mailboxMatches
-
-on flattenMailboxes(boxes)
-  tell application "Mail"
-    set acc to {}
-    repeat with mb in boxes
-      set end of acc to mb
-      try
-        set nested to mailboxes of mb
-        set acc to acc & my flattenMailboxes(nested)
-      end try
+    repeat groupCount times
+      set accHint to item idx of argv
+      set mbPath to item (idx + 1) of argv
+      set msgCount to (item (idx + 2) of argv) as integer
+      set idx to idx + 3
+      set acc to my findAccount(accHint)
+      if acc is missing value then
+        repeat msgCount times
+          set rowId to item idx of argv
+          set idx to idx + 2
+          set outText to outText & "failed " & rowId & " account not found" & linefeed
+        end repeat
+      else
+        set mb to my mailboxFromPath(acc, mbPath)
+        if mb is missing value then
+          repeat msgCount times
+            set rowId to item idx of argv
+            set idx to idx + 2
+            set outText to outText & "failed " & rowId & " mailbox not found" & linefeed
+          end repeat
+        else
+          set destBox to missing value
+          if actionName is "move" then
+            set destAcc to acc
+            if destAccount is not "" then
+              set looked to my findAccount(destAccount)
+              if looked is not missing value then set destAcc to looked
+            end if
+            set destBox to my mailboxFromPath(destAcc, destMailbox)
+          end if
+          repeat msgCount times
+            set rowId to item idx of argv
+            set mid to item (idx + 1) of argv
+            set idx to idx + 2
+            set theMsg to my findMessage(mb, mid)
+            if theMsg is missing value then
+              set outText to outText & "failed " & rowId & " not found in Mail" & linefeed
+            else if actionName is "trash" and my isTrashMailbox(mb) then
+              set outText to outText & "skipped " & rowId & " already in Trash" & linefeed
+            else if actionName is "junk" and my isJunkMailbox(mb) then
+              set outText to outText & "skipped " & rowId & " already in Junk" & linefeed
+            else
+              try
+                if actionName is "mark-read" then
+                  set read status of theMsg to true
+                else if actionName is "mark-unread" then
+                  set read status of theMsg to false
+                else if actionName is "trash" then
+                  set trashBox to trash mailbox of acc
+                  move theMsg to trashBox
+                else if actionName is "junk" then
+                  set junk mail status of theMsg to true
+                  move theMsg to (junk mailbox of acc)
+                else if actionName is "move" then
+                  if destBox is missing value then error "destination mailbox not found"
+                  move theMsg to destBox
+                else
+                  error "unknown action"
+                end if
+                set outText to outText & "changed " & rowId & linefeed
+              on error errMsg
+                set outText to outText & "failed " & rowId & " " & my oneLine(errMsg) & linefeed
+              end try
+            end if
+          end repeat
+        end if
+      end if
     end repeat
-    return acc
   end tell
-end flattenMailboxes
+  return outText
+end processArgs
 
-on allMailboxes(acc)
-  tell application "Mail"
-    set boxes to {}
-    try
-      set end of boxes to inbox of acc
-    end try
-    try
-      set end of boxes to junk mailbox of acc
-    end try
-    try
-      set end of boxes to drafts mailbox of acc
-    end try
-    try
-      set end of boxes to sent mailbox of acc
-    end try
-    try
-      set end of boxes to trash mailbox of acc
-    end try
-    try
-      set boxes to boxes & my flattenMailboxes(mailboxes of acc)
-    end try
-    return boxes
-  end tell
-end allMailboxes
+on oneLine(msg)
+  set t to msg as text
+  set AppleScript's text item delimiters to {return, linefeed}
+  set parts to text items of t
+  set AppleScript's text item delimiters to " "
+  set t to parts as text
+  set AppleScript's text item delimiters to ""
+  return t
+end oneLine
 
-on findByMessageId(mid, mailboxFilter)
+on ciEqual(a, b)
+  ignoring case
+    return a is b
+  end ignoring
+end ciEqual
+
+on findAccount(hint)
+  if hint is "" then return missing value
   tell application "Mail"
     repeat with acc in accounts
-      set boxes to my allMailboxes(acc)
-      repeat with mb in boxes
-        if my mailboxMatches(mb, mailboxFilter) then
-          try
-            set hits to (every message of mb whose message id is mid)
-            if (count of hits) > 0 then return hits
-          end try
-        end if
-      end repeat
-    end repeat
-  end tell
-  return {}
-end findByMessageId
-
-on findBySender(senderNeedle, mailboxFilter)
-  tell application "Mail"
-    set found to {}
-    repeat with acc in accounts
-      set boxes to my allMailboxes(acc)
-      repeat with mb in boxes
-        if my mailboxMatches(mb, mailboxFilter) then
-          try
-            set hits to (every message of mb whose sender contains senderNeedle)
-            repeat with theMsg in hits
-              set end of found to theMsg
-            end repeat
-          end try
-        end if
-      end repeat
-    end repeat
-    return found
-  end tell
-end findBySender
-
-on findDestMailbox(destName, theMsg)
-  tell application "Mail"
-    try
-      set acc to account of mailbox of theMsg
-    on error
-      return missing value
-    end try
-    set boxes to my allMailboxes(acc)
-    repeat with mb in boxes
       try
-        if name of mb is destName then return mb
+        if name of acc is hint then return acc
+      end try
+      try
+        if (user name of acc) is hint then return acc
+      end try
+      try
+        set addrs to email addresses of acc
+        repeat with addr in addrs
+          if (addr as text) is hint then return acc
+        end repeat
       end try
     end repeat
-    repeat with mb in boxes
-      try
-        if name of mb contains destName then return mb
-      end try
-    end repeat
-    repeat with otherAcc in accounts
-      set boxes to my allMailboxes(otherAcc)
-      repeat with mb in boxes
+    ignoring case
+      repeat with acc in accounts
         try
-          if name of mb is destName then return mb
+          if name of acc is hint then return acc
+        end try
+        try
+          if (user name of acc) is hint then return acc
+        end try
+        try
+          set addrs to email addresses of acc
+          repeat with addr in addrs
+            if (addr as text) is hint then return acc
+          end repeat
         end try
       end repeat
+    end ignoring
+  end tell
+  return missing value
+end findAccount
+
+on mailboxFromPath(acc, mailboxPath)
+  if mailboxPath is "" then return missing value
+  tell application "Mail"
+    if my ciEqual(mailboxPath, "INBOX") or my ciEqual(mailboxPath, "Inbox") then
+      try
+        return inbox of acc
+      end try
+    end if
+    if my ciEqual(mailboxPath, "Trash") or my ciEqual(mailboxPath, "Deleted Messages") or my ciEqual(mailboxPath, "Deleted Items") then
+      try
+        return trash mailbox of acc
+      end try
+    end if
+    if my ciEqual(mailboxPath, "Junk") or my ciEqual(mailboxPath, "Spam") then
+      try
+        return junk mailbox of acc
+      end try
+    end if
+    if my ciEqual(mailboxPath, "Sent") or my ciEqual(mailboxPath, "Sent Messages") or my ciEqual(mailboxPath, "Sent Mail") then
+      try
+        return sent mailbox of acc
+      end try
+    end if
+    if my ciEqual(mailboxPath, "Drafts") then
+      try
+        return drafts mailbox of acc
+      end try
+    end if
+    set AppleScript's text item delimiters to "/"
+    set parts to text items of mailboxPath
+    set AppleScript's text item delimiters to ""
+    if (count of parts) is 0 then return missing value
+    set firstPart to item 1 of parts
+    set current to missing value
+    if my ciEqual(firstPart, "INBOX") or my ciEqual(firstPart, "Inbox") then
+      try
+        set current to inbox of acc
+      end try
+      if (count of parts) is 1 then return current
+      set parts to items 2 thru -1 of parts
+    else
+      set current to my childMailbox(mailboxes of acc, firstPart)
+      if current is missing value then return missing value
+      if (count of parts) is 1 then return current
+      set parts to items 2 thru -1 of parts
+    end if
+    repeat with partName in parts
+      if current is missing value then return missing value
+      set current to my childMailbox(mailboxes of current, partName as text)
+    end repeat
+    return current
+  end tell
+end mailboxFromPath
+
+on childMailbox(boxes, wanted)
+  tell application "Mail"
+    repeat with mb in boxes
+      try
+        if my ciEqual(name of mb, wanted) then return mb
+      end try
     end repeat
   end tell
   return missing value
-end findDestMailbox
+end childMailbox
+
+on findMessage(mb, mid)
+  tell application "Mail"
+    try
+      set hits to (every message of mb whose message id is mid)
+      if (count of hits) is 1 then return item 1 of hits
+    end try
+  end tell
+  return missing value
+end findMessage
+
+on isTrashMailbox(mb)
+  tell application "Mail"
+    try
+      set n to name of mb
+      if my ciEqual(n, "Trash") or my ciEqual(n, "Deleted Messages") or my ciEqual(n, "Deleted Items") then return true
+    end try
+  end tell
+  return false
+end isTrashMailbox
+
+on isJunkMailbox(mb)
+  tell application "Mail"
+    try
+      set n to name of mb
+      if my ciEqual(n, "Junk") or my ciEqual(n, "Spam") then return true
+    end try
+  end tell
+  return false
+end isJunkMailbox
+"#;
+
+pub const MAIL_READ_SCRIPT: &str = r#"on run argv
+  with timeout of 3600 seconds
+    if (count of argv) < 3 then error "missing arguments"
+    set accHint to item 1 of argv
+    set mbPath to item 2 of argv
+    set mid to item 3 of argv
+    tell application "Mail"
+      set acc to my findAccount(accHint)
+      if acc is missing value then error "account not found"
+      set mb to my mailboxFromPath(acc, mbPath)
+      if mb is missing value then error "mailbox not found"
+      set theMsg to my findMessage(mb, mid)
+      if theMsg is missing value then error "message not found"
+      set src to ""
+      try
+        set src to source of theMsg
+      end try
+      if src is "" then error "Mail.app returned no RFC 822 source"
+      return src
+    end tell
+  end timeout
+end run
+
+on ciEqual(a, b)
+  ignoring case
+    return a is b
+  end ignoring
+end ciEqual
+
+on findAccount(hint)
+  if hint is "" then return missing value
+  tell application "Mail"
+    ignoring case
+      repeat with acc in accounts
+        try
+          if name of acc is hint then return acc
+        end try
+        try
+          if (user name of acc) is hint then return acc
+        end try
+        try
+          set addrs to email addresses of acc
+          repeat with addr in addrs
+            if (addr as text) is hint then return acc
+          end repeat
+        end try
+      end repeat
+    end ignoring
+  end tell
+  return missing value
+end findAccount
+
+on mailboxFromPath(acc, mailboxPath)
+  if mailboxPath is "" then return missing value
+  tell application "Mail"
+    if my ciEqual(mailboxPath, "INBOX") or my ciEqual(mailboxPath, "Inbox") then
+      try
+        return inbox of acc
+      end try
+    end if
+    set AppleScript's text item delimiters to "/"
+    set parts to text items of mailboxPath
+    set AppleScript's text item delimiters to ""
+    if (count of parts) is 0 then return missing value
+    set firstPart to item 1 of parts
+    set current to missing value
+    if my ciEqual(firstPart, "INBOX") or my ciEqual(firstPart, "Inbox") then
+      try
+        set current to inbox of acc
+      end try
+      if (count of parts) is 1 then return current
+      set parts to items 2 thru -1 of parts
+    else
+      set current to my childMailbox(mailboxes of acc, firstPart)
+      if current is missing value then return missing value
+      if (count of parts) is 1 then return current
+      set parts to items 2 thru -1 of parts
+    end if
+    repeat with partName in parts
+      if current is missing value then return missing value
+      set current to my childMailbox(mailboxes of current, partName as text)
+    end repeat
+    return current
+  end tell
+end mailboxFromPath
+
+on childMailbox(boxes, wanted)
+  tell application "Mail"
+    repeat with mb in boxes
+      try
+        if my ciEqual(name of mb, wanted) then return mb
+      end try
+    end repeat
+  end tell
+  return missing value
+end childMailbox
+
+on findMessage(mb, mid)
+  tell application "Mail"
+    try
+      set hits to (every message of mb whose message id is mid)
+      if (count of hits) is 1 then return item 1 of hits
+    end try
+  end tell
+  return missing value
+end findMessage
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,22 +384,43 @@ pub struct WriteRequest {
     pub action: WriteAction,
     pub id: Option<String>,
     pub sender: Option<String>,
+    pub from_exact: Option<String>,
+    pub domain: Option<String>,
     pub mailbox: Option<String>,
     pub destination: Option<String>,
     pub apply: bool,
+    pub max: usize,
+    pub db_path: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ItemOutcome {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WriteResult {
     pub action: String,
     pub dry_run: bool,
-    pub apply: bool,
     pub count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub changed: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub matched_in_mail: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<ResolvedDestination>,
+    pub changed: Vec<i64>,
+    pub skipped: Vec<ItemOutcome>,
+    pub failed: Vec<ItemOutcome>,
     pub matched: Vec<Message>,
+}
+
+impl WriteResult {
+    pub fn expected(&self) -> usize {
+        self.matched.len() + self.skipped.len() + self.failed.len()
+    }
+
+    pub fn is_complete_success(&self) -> bool {
+        self.failed.is_empty() && self.changed.len() + self.skipped.len() == self.count
+    }
 }
 
 pub trait ScriptRunner {
@@ -270,74 +468,75 @@ impl ScriptRunner for OsascriptRunner {
     }
 }
 
-pub fn action_args(request: &WriteRequest, matched: &[Message]) -> Result<Vec<String>> {
-    if request.action == WriteAction::Move && request.destination.is_none() {
-        bail!("--to is required for move");
-    }
-    let dest = request
-        .destination
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("-")
-        .to_string();
-    let mailbox = request
-        .mailbox
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("-")
-        .to_string();
-
-    let mut args = vec![
-        request.action.as_str().to_string(),
-        String::new(),
-        dest,
-        mailbox,
-    ];
-
-    if let Some(id) = &request.id {
-        args[1] = "id".to_string();
-        let mut ids = Vec::new();
-        for message in matched {
-            if let Some(header) = &message.message_id_header {
-                ids.extend(crate::schema::header_variants(header));
-            }
-        }
-        if ids.is_empty() {
-            ids.extend(crate::schema::header_variants(id));
-        }
-        if ids.is_empty() {
-            bail!("cannot apply by id without an RFC Message-ID");
-        }
-        args.extend(ids);
-    } else if let Some(sender) = &request.sender {
-        args[1] = "sender".to_string();
-        args.push(sender.clone());
-    } else {
-        bail!("provide --id or --sender");
-    }
-    Ok(args)
-}
-
 pub fn run_write<R: ScriptRunner>(
     conn: &Connection,
     request: &WriteRequest,
     runner: &R,
 ) -> Result<WriteResult> {
-    let matched = messages_for_write(
+    if request.action == WriteAction::Move && request.destination.is_none() {
+        bail!("--to is required for move");
+    }
+    let candidates = messages_for_write(
         conn,
         request.id.as_deref(),
         request.sender.as_deref(),
+        request.from_exact.as_deref(),
+        request.domain.as_deref(),
         request.mailbox.as_deref(),
+        request.max,
     )?;
 
+    let mut skipped = Vec::new();
+    let mut matched = Vec::new();
+    for message in candidates {
+        if let Some(reason) = skip_reason(request.action.as_str(), &message) {
+            skipped.push(ItemOutcome {
+                id: message.id,
+                reason: Some(reason.to_string()),
+            });
+        } else {
+            matched.push(message);
+        }
+    }
+
+    let destinations = if request.action == WriteAction::Move {
+        if let Some(to) = &request.destination {
+            let resolved = resolve_move_destination(conn, &matched, to)?;
+            if resolved.is_empty() {
+                bail!("no mailbox named {to}");
+            }
+            if !resolved
+                .iter()
+                .all(|d| d.path.eq_ignore_ascii_case(&resolved[0].path))
+            {
+                bail!(
+                    "--to {to} resolved to different mailboxes across accounts: {}",
+                    resolved
+                        .iter()
+                        .map(|d| format!("{}:{}", d.account, d.path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            resolved
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let destination_path = destinations.first().cloned();
+
+    let count = matched.len() + skipped.len();
     if !request.apply {
         return Ok(WriteResult {
             action: request.action.as_str().to_string(),
             dry_run: true,
-            apply: false,
-            count: matched.len(),
-            changed: None,
-            matched_in_mail: None,
+            count,
+            destinations,
+            changed: Vec::new(),
+            skipped,
+            failed: Vec::new(),
             matched,
         });
     }
@@ -346,153 +545,257 @@ pub fn run_write<R: ScriptRunner>(
         return Ok(WriteResult {
             action: request.action.as_str().to_string(),
             dry_run: false,
-            apply: true,
-            count: 0,
-            changed: Some(0),
-            matched_in_mail: Some(0),
+            count,
+            destinations,
+            changed: Vec::new(),
+            skipped,
+            failed: Vec::new(),
             matched,
         });
     }
 
-    let args = action_args(request, &matched)?;
-    let output = runner.run(MAIL_ACTION_SCRIPT, &args)?;
-    let (changed, found) = parse_apply_output(&output);
+    let (prepared, mut failed) = prepare_apply_messages(&matched, request.db_path.as_deref())?;
+    let mut changed = Vec::new();
+    for chunk in prepared.chunks(APPLY_BATCH_SIZE) {
+        let args = apply_args(
+            request.action,
+            destination_path.as_ref().map(|d| d.path.as_str()),
+            chunk,
+        );
+        let output = runner.run(MAIL_ACTION_SCRIPT, &args)?;
+        let parsed = parse_apply_output(&output);
+        changed.extend(parsed.changed);
+        failed.extend(parsed.failed);
+        skipped.extend(parsed.skipped);
+        for item in chunk {
+            let accounted = changed.contains(&item.rowid)
+                || failed.iter().any(|f| f.id == item.rowid)
+                || skipped.iter().any(|s| s.id == item.rowid);
+            if !accounted {
+                failed.push(ItemOutcome {
+                    id: item.rowid,
+                    reason: Some("no result from Mail.app".to_string()),
+                });
+            }
+        }
+    }
+
     Ok(WriteResult {
         action: request.action.as_str().to_string(),
         dry_run: false,
-        apply: true,
-        count: matched.len(),
+        count,
+        destinations,
         changed,
-        matched_in_mail: found,
+        skipped,
+        failed,
         matched,
     })
 }
 
-fn parse_apply_output(output: &str) -> (Option<u32>, Option<u32>) {
-    let mut parts = output.split_whitespace();
-    let changed = parts.next().and_then(|s| s.parse().ok());
-    let found = parts.next().and_then(|s| s.parse().ok());
-    (changed, found)
+struct ApplyMessage {
+    rowid: i64,
+    account: String,
+    mailbox_path: String,
+    message_id_header: String,
+}
+
+fn prepare_apply_messages(
+    matched: &[Message],
+    db_path: Option<&std::path::Path>,
+) -> Result<(Vec<ApplyMessage>, Vec<ItemOutcome>)> {
+    let mut prepared = Vec::with_capacity(matched.len());
+    let mut failed = Vec::new();
+    for message in matched {
+        let Some(account) = message.account.clone() else {
+            failed.push(ItemOutcome {
+                id: message.id,
+                reason: Some("message has no account".to_string()),
+            });
+            continue;
+        };
+        let Some(mailbox_path) = message.mailbox_path.clone() else {
+            failed.push(ItemOutcome {
+                id: message.id,
+                reason: Some("message has no mailbox path".to_string()),
+            });
+            continue;
+        };
+        let header = message
+            .message_id_header
+            .clone()
+            .or_else(|| header_from_emlx(message, db_path));
+        let Some(header) = header else {
+            failed.push(ItemOutcome {
+                id: message.id,
+                reason: Some("no RFC Message-ID".to_string()),
+            });
+            continue;
+        };
+        prepared.push(ApplyMessage {
+            rowid: message.id,
+            account,
+            mailbox_path,
+            message_id_header: header,
+        });
+    }
+    Ok((prepared, failed))
+}
+
+fn header_from_emlx(message: &Message, db_path: Option<&std::path::Path>) -> Option<String> {
+    let db_path = db_path?;
+    let root = envelope_version_root(db_path)?;
+    let mailbox = message.mailbox.as_deref()?;
+    let path = find_emlx(&root, message.id, mailbox).ok().flatten()?;
+    crate::emlx::parse_emlx_file(&path).ok()?.message_id_header
+}
+
+fn apply_args(
+    action: WriteAction,
+    destination_path: Option<&str>,
+    chunk: &[ApplyMessage],
+) -> Vec<String> {
+    let mut groups: Vec<(String, String, Vec<&ApplyMessage>)> = Vec::new();
+    for item in chunk {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|(account, path, _)| account == &item.account && path == &item.mailbox_path)
+        {
+            group.2.push(item);
+        } else {
+            groups.push((item.account.clone(), item.mailbox_path.clone(), vec![item]));
+        }
+    }
+
+    let mut args = vec![
+        action.as_str().to_string(),
+        String::new(),
+        destination_path.unwrap_or("").to_string(),
+        groups.len().to_string(),
+    ];
+    for (account, path, items) in groups {
+        args.push(account);
+        args.push(path);
+        args.push(items.len().to_string());
+        for item in items {
+            args.push(item.rowid.to_string());
+            let mid = header_variants(&item.message_id_header)
+                .into_iter()
+                .find(|v| v.starts_with('<'))
+                .unwrap_or_else(|| item.message_id_header.clone());
+            args.push(mid);
+        }
+    }
+    args
+}
+
+struct ParsedApply {
+    changed: Vec<i64>,
+    skipped: Vec<ItemOutcome>,
+    failed: Vec<ItemOutcome>,
+}
+
+fn parse_apply_output(output: &str) -> ParsedApply {
+    let mut parsed = ParsedApply {
+        changed: Vec::new(),
+        skipped: Vec::new(),
+        failed: Vec::new(),
+    };
+    for line in output.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let status = parts.next().unwrap_or("");
+        let id = parts.next().and_then(|s| s.parse::<i64>().ok());
+        let reason = parts
+            .next()
+            .map(ToOwned::to_owned)
+            .filter(|s| !s.is_empty());
+        let Some(id) = id else {
+            continue;
+        };
+        match status {
+            "changed" => parsed.changed.push(id),
+            "skipped" => parsed.skipped.push(ItemOutcome { id, reason }),
+            "failed" => parsed.failed.push(ItemOutcome { id, reason }),
+            _ => {}
+        }
+    }
+    parsed
+}
+
+pub fn read_via_mail<R: ScriptRunner>(
+    runner: &R,
+    account: &str,
+    mailbox_path: &str,
+    message_id_header: &str,
+) -> Result<String> {
+    let mid = header_variants(message_id_header)
+        .into_iter()
+        .find(|v| v.starts_with('<'))
+        .unwrap_or_else(|| message_id_header.to_string());
+    let source = runner.run(
+        MAIL_READ_SCRIPT,
+        &[account.to_string(), mailbox_path.to_string(), mid],
+    )?;
+    if source.trim().is_empty() {
+        bail!("Mail.app returned no RFC 822 source");
+    }
+    Ok(source)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Message;
-
-    struct RecordingRunner {
-        script: std::sync::Mutex<Option<String>>,
-        args: std::sync::Mutex<Option<Vec<String>>>,
-        response: String,
-    }
-
-    impl RecordingRunner {
-        fn new(response: &str) -> Self {
-            Self {
-                script: std::sync::Mutex::new(None),
-                args: std::sync::Mutex::new(None),
-                response: response.to_string(),
-            }
-        }
-    }
-
-    impl ScriptRunner for RecordingRunner {
-        fn run(&self, script: &str, args: &[String]) -> Result<String> {
-            *self.script.lock().unwrap() = Some(script.to_string());
-            *self.args.lock().unwrap() = Some(args.to_vec());
-            Ok(self.response.clone())
-        }
-    }
-
-    fn sample_message() -> Message {
-        Message {
-            id: 7,
-            subject: "Hello".into(),
-            sender_name: Some("Alice".into()),
-            sender_address: Some("alice@example.com".into()),
-            date: Some("2025-01-01T00:00:00Z".into()),
-            mailbox: Some("imap://am@imap.mail.me.com/INBOX".into()),
-            read: false,
-            flagged: false,
-            deleted: false,
-            remote_id: Some(99),
-            message_id: Some(5),
-            message_id_header: Some("<abc@example.com>".into()),
-        }
-    }
 
     #[test]
-    fn script_uses_argv_and_does_not_embed_needles() {
-        assert!(MAIL_ACTION_SCRIPT.contains("on run argv"));
-        assert!(MAIL_ACTION_SCRIPT.contains("item 1 of argv"));
-        assert!(!MAIL_ACTION_SCRIPT.contains("alice@example.com"));
-        let args = action_args(
-            &WriteRequest {
-                action: WriteAction::Junk,
-                id: None,
-                sender: Some("alice@example.com".into()),
-                mailbox: Some("INBOX".into()),
-                destination: None,
-                apply: true,
+    fn apply_args_group_by_mailbox_and_pass_rowids() {
+        let chunk = vec![
+            ApplyMessage {
+                rowid: 1,
+                account: "am@imap.mail.me.com".into(),
+                mailbox_path: "INBOX".into(),
+                message_id_header: "<a@example.com>".into(),
             },
-            &[],
-        )
-        .unwrap();
+            ApplyMessage {
+                rowid: 2,
+                account: "am@imap.mail.me.com".into(),
+                mailbox_path: "INBOX".into(),
+                message_id_header: "<b@example.com>".into(),
+            },
+        ];
+        let args = apply_args(WriteAction::Junk, None, &chunk);
         assert_eq!(
             args,
-            vec!["junk", "sender", "-", "INBOX", "alice@example.com"]
+            vec![
+                "junk",
+                "",
+                "",
+                "1",
+                "am@imap.mail.me.com",
+                "INBOX",
+                "2",
+                "1",
+                "<a@example.com>",
+                "2",
+                "<b@example.com>",
+            ]
         );
-        assert!(!MAIL_ACTION_SCRIPT.contains(&args[4]));
+        assert!(MAIL_ACTION_SCRIPT.contains("on run argv"));
+        assert!(MAIL_ACTION_SCRIPT.contains("with timeout of 3600 seconds"));
+        assert!(!MAIL_ACTION_SCRIPT.contains("delete theMsg"));
+        assert!(MAIL_ACTION_SCRIPT.contains("junk mail status of theMsg to true"));
+        assert!(!MAIL_ACTION_SCRIPT.contains("news@deals.example"));
     }
 
     #[test]
-    fn apply_args_pass_message_id_variants() {
-        let args = action_args(
-            &WriteRequest {
-                action: WriteAction::MarkRead,
-                id: Some("7".into()),
-                sender: None,
-                mailbox: None,
-                destination: None,
-                apply: true,
-            },
-            &[sample_message()],
-        )
-        .unwrap();
-        assert_eq!(args[0], "mark-read");
-        assert_eq!(args[1], "id");
-        assert!(args.iter().any(|a| a == "<abc@example.com>"));
-        assert!(args.iter().any(|a| a == "abc@example.com"));
-    }
-
-    #[test]
-    fn parse_counts() {
-        assert_eq!(parse_apply_output("3 4"), (Some(3), Some(4)));
-    }
-
-    #[test]
-    fn dry_run_does_not_invoke_runner() {
-        // Covered in integration tests with a real SQLite fixture.
-        let _ = sample_message();
-    }
-
-    #[test]
-    fn recording_runner_captures_static_script() {
-        let runner = RecordingRunner::new("1 1");
-        let matched = [sample_message()];
-        let request = WriteRequest {
-            action: WriteAction::Trash,
-            id: Some("7".into()),
-            sender: None,
-            mailbox: None,
-            destination: None,
-            apply: true,
-        };
-        let args = action_args(&request, &matched).unwrap();
-        let output = runner.run(MAIL_ACTION_SCRIPT, &args).unwrap();
-        assert_eq!(output, "1 1");
-        let script = runner.script.lock().unwrap().clone().unwrap();
-        assert_eq!(script, MAIL_ACTION_SCRIPT);
-        assert!(script.contains("on run argv"));
+    fn parse_counts_and_failures() {
+        let parsed = parse_apply_output(
+            "changed 1\nskipped 2 already in Trash\nfailed 3 not found in Mail\n",
+        );
+        assert_eq!(parsed.changed, vec![1]);
+        assert_eq!(parsed.skipped[0].id, 2);
+        assert_eq!(parsed.failed[0].id, 3);
+        assert_eq!(
+            parsed.failed[0].reason.as_deref(),
+            Some("not found in Mail")
+        );
     }
 }

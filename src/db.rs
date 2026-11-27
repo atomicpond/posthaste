@@ -1,7 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
+use crate::paths::{
+    mailbox_kind, mailbox_path_matches, parse_mailbox_url, MailboxKind, MailboxRef,
+};
 use crate::schema::{
     format_timestamp, header_variants, like_contains, parse_id_token, require_messages, IdToken,
     Schema,
@@ -25,6 +28,10 @@ pub struct Message {
     pub sender_address: Option<String>,
     pub date: Option<String>,
     pub mailbox: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mailbox_path: Option<String>,
     pub read: bool,
     pub flagged: bool,
     pub deleted: bool,
@@ -46,22 +53,22 @@ pub struct SenderGroup {
     pub sample_subject: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedDestination {
+    pub account: String,
+    pub path: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ListOptions {
     pub unread: bool,
     pub mailbox: Option<String>,
     pub sender: Option<String>,
+    pub from_exact: Option<String>,
+    pub domain: Option<String>,
     pub subject: Option<String>,
     pub limit: usize,
-    pub include_deleted: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SenderOptions {
-    pub unread: bool,
-    pub mailbox: Option<String>,
-    pub limit: usize,
-    pub min_count: i64,
     pub include_deleted: bool,
 }
 
@@ -71,8 +78,37 @@ impl Default for ListOptions {
             unread: false,
             mailbox: None,
             sender: None,
+            from_exact: None,
+            domain: None,
             subject: None,
             limit: 50,
+            include_deleted: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SenderOptions {
+    pub unread: bool,
+    pub mailbox: Option<String>,
+    pub sender: Option<String>,
+    pub from_exact: Option<String>,
+    pub domain: Option<String>,
+    pub limit: usize,
+    pub min_count: i64,
+    pub include_deleted: bool,
+}
+
+impl Default for SenderOptions {
+    fn default() -> Self {
+        Self {
+            unread: false,
+            mailbox: None,
+            sender: None,
+            from_exact: None,
+            domain: None,
+            limit: 50,
+            min_count: 1,
             include_deleted: false,
         }
     }
@@ -81,7 +117,7 @@ impl Default for ListOptions {
 pub fn list_mailboxes(conn: &Connection) -> Result<Vec<Mailbox>> {
     let schema = require_messages(conn)?;
     if !schema.has_table("mailboxes") {
-        anyhow::bail!("Envelope Index is missing a mailboxes table");
+        bail!("Envelope Index is missing a mailboxes table");
     }
 
     let sql = format!(
@@ -97,12 +133,12 @@ pub fn list_mailboxes(conn: &Connection) -> Result<Vec<Mailbox>> {
         let url: String = row.get(1)?;
         let total: i64 = row.get(2)?;
         let unread: i64 = row.get(3)?;
-        let (account, name) = parse_mailbox_url(&url);
+        let parsed = parse_mailbox_url(&url);
         Ok(Mailbox {
             id,
             url,
-            account,
-            name,
+            account: parsed.account,
+            name: parsed.path,
             total,
             unread,
         })
@@ -113,51 +149,20 @@ pub fn list_mailboxes(conn: &Connection) -> Result<Vec<Mailbox>> {
 
 pub fn list_messages(conn: &Connection, opts: &ListOptions) -> Result<Vec<Message>> {
     let schema = require_messages(conn)?;
-    let (where_sql, params) = message_filters(&schema, opts)?;
+    let (where_sql, params) = message_filters(conn, &schema, opts)?;
     let sql = format!(
-        "SELECT
-            m.ROWID,
-            {subject},
-            {sender_name},
-            {sender_address},
-            {date},
-            {mailbox},
-            {read},
-            {flagged},
-            {deleted},
-            {remote_id},
-            {message_id},
-            {message_id_header}
-         FROM messages m
-         {subject_join}
-         {sender_join}
-         {mailbox_join}
-         {global_join}
+        "{select}
          {where_sql}
          ORDER BY {date} DESC
          LIMIT ?",
-        subject = schema.subject_select(),
-        sender_name = schema.sender_name_expr(),
-        sender_address = schema.sender_address_expr(),
+        select = schema.message_select()?,
         date = schema.date_expr(),
-        mailbox = schema.mailbox_url_expr(),
-        read = schema.read_expr(),
-        flagged = schema.flagged_expr(),
-        deleted = schema.deleted_expr(),
-        remote_id = schema.remote_id_expr(),
-        message_id = schema.message_id_expr(),
-        message_id_header = schema.message_id_header_expr(),
-        subject_join = schema.subject_join(),
-        sender_join = schema.sender_join(),
-        mailbox_join = schema.mailbox_join(),
-        global_join = schema.global_data_join(),
     );
-
-    let mut values: Vec<Box<dyn rusqlite::ToSql>> = params;
+    let mut values = params;
     values.push(Box::new(opts.limit as i64));
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(values.iter().map(|p| p.as_ref())), |row| {
-        Ok(message_from_row(row)?)
+        message_from_row(row)
     })?;
     rows.collect::<Result<Vec<_>, _>>()
         .context("failed to list messages")
@@ -166,18 +171,19 @@ pub fn list_messages(conn: &Connection, opts: &ListOptions) -> Result<Vec<Messag
 pub fn list_senders(conn: &Connection, opts: &SenderOptions) -> Result<Vec<SenderGroup>> {
     let schema = require_messages(conn)?;
     if !schema.has_table("addresses") || !schema.has_column("messages", "sender") {
-        anyhow::bail!("Envelope Index has no sender addresses to group");
+        bail!("Envelope Index has no sender addresses to group");
     }
-
     let list_opts = ListOptions {
         unread: opts.unread,
         mailbox: opts.mailbox.clone(),
-        sender: None,
+        sender: opts.sender.clone(),
+        from_exact: opts.from_exact.clone(),
+        domain: opts.domain.clone(),
         subject: None,
-        limit: usize::MAX,
+        limit: opts.limit,
         include_deleted: opts.include_deleted,
     };
-    let (where_sql, params) = message_filters(&schema, &list_opts)?;
+    let (where_sql, params) = message_filters(conn, &schema, &list_opts)?;
     let sql = format!(
         "SELECT
             sender_address,
@@ -195,7 +201,6 @@ pub fn list_senders(conn: &Connection, opts: &SenderOptions) -> Result<Vec<Sende
                     OVER (PARTITION BY LOWER({sender_address})) AS unread_count,
                 MAX({date}) OVER (PARTITION BY LOWER({sender_address})) AS latest,
                 {subject} AS sample_subject,
-                {date} AS sort_date,
                 ROW_NUMBER() OVER (
                     PARTITION BY LOWER({sender_address})
                     ORDER BY {date} DESC
@@ -212,7 +217,7 @@ pub fn list_senders(conn: &Connection, opts: &SenderOptions) -> Result<Vec<Sende
          LIMIT ?",
         sender_address = schema.sender_address_expr(),
         sender_name = schema.sender_name_expr(),
-        read = schema.read_expr(),
+        read = schema.read_expr()?,
         date = schema.date_expr(),
         subject = schema.subject_select(),
         subject_join = schema.subject_join(),
@@ -220,8 +225,7 @@ pub fn list_senders(conn: &Connection, opts: &SenderOptions) -> Result<Vec<Sende
         mailbox_join = schema.mailbox_join(),
         global_join = schema.global_data_join(),
     );
-
-    let mut values: Vec<Box<dyn rusqlite::ToSql>> = params;
+    let mut values = params;
     values.push(Box::new(opts.min_count));
     values.push(Box::new(opts.limit as i64));
     let mut stmt = conn.prepare(&sql)?;
@@ -242,129 +246,218 @@ pub fn list_senders(conn: &Connection, opts: &SenderOptions) -> Result<Vec<Sende
 
 pub fn lookup_message(conn: &Connection, id: &str) -> Result<Option<Message>> {
     let schema = require_messages(conn)?;
-    let mut clauses = Vec::new();
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     match parse_id_token(id) {
-        IdToken::Numeric(n) => {
-            clauses.push("m.ROWID = ?".to_string());
-            params.push(Box::new(n));
-            if schema.has_column("messages", "remote_id") {
-                clauses.push("m.remote_id = ?".to_string());
-                params.push(Box::new(n));
-            }
-            if schema.has_column("messages", "message_id") {
-                clauses.push("m.message_id = ?".to_string());
-                params.push(Box::new(n));
-            }
-        }
-        IdToken::Header(header) => {
-            if schema.has_table("message_global_data")
-                && schema.has_column("message_global_data", "message_id_header")
-            {
-                for variant in header_variants(header) {
-                    clauses.push("g.message_id_header = ?".to_string());
-                    params.push(Box::new(variant));
-                }
-            } else {
-                anyhow::bail!("this Envelope Index has no RFC Message-ID column to look up {id}");
-            }
+        IdToken::Numeric(n) => lookup_by_rowid(conn, &schema, n),
+        IdToken::Header(header) => lookup_by_header(conn, &schema, header),
+    }
+}
+
+fn lookup_by_rowid(conn: &Connection, schema: &Schema, rowid: i64) -> Result<Option<Message>> {
+    let sql = format!(
+        "{select}
+         WHERE m.ROWID = ?
+         LIMIT 1",
+        select = schema.message_select()?,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    stmt.query_row(rusqlite::params![rowid], message_from_row)
+        .optional()
+        .context("failed to look up message")
+}
+
+fn lookup_by_header(conn: &Connection, schema: &Schema, header: &str) -> Result<Option<Message>> {
+    if schema.global_data_join().is_empty() {
+        bail!("this Envelope Index has no RFC Message-ID column to look up {header}");
+    }
+    let variants = header_variants(header);
+    let placeholders = variants
+        .iter()
+        .map(|_| "g.message_id_header = ?")
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!(
+        "{select}
+         WHERE {placeholders}
+         ORDER BY m.ROWID",
+        select = schema.message_select()?,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(variants.iter()), message_from_row)?;
+    let matches = rows.collect::<Result<Vec<_>, _>>()?;
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches.into_iter().next().unwrap())),
+        _ => {
+            let listing = matches
+                .iter()
+                .map(|m| {
+                    format!(
+                        "ROWID {} ({}) in {}",
+                        m.id,
+                        m.subject,
+                        m.mailbox.as_deref().unwrap_or("unknown mailbox")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!(
+                "RFC Message-ID {header} matches {} messages: {listing}",
+                matches.len()
+            );
         }
     }
-
-    let sql = format!(
-        "SELECT
-            m.ROWID,
-            {subject},
-            {sender_name},
-            {sender_address},
-            {date},
-            {mailbox},
-            {read},
-            {flagged},
-            {deleted},
-            {remote_id},
-            {message_id},
-            {message_id_header}
-         FROM messages m
-         {subject_join}
-         {sender_join}
-         {mailbox_join}
-         {global_join}
-         WHERE {where_sql}
-         LIMIT 1",
-        subject = schema.subject_select(),
-        sender_name = schema.sender_name_expr(),
-        sender_address = schema.sender_address_expr(),
-        date = schema.date_expr(),
-        mailbox = schema.mailbox_url_expr(),
-        read = schema.read_expr(),
-        flagged = schema.flagged_expr(),
-        deleted = schema.deleted_expr(),
-        remote_id = schema.remote_id_expr(),
-        message_id = schema.message_id_expr(),
-        message_id_header = schema.message_id_header_expr(),
-        subject_join = schema.subject_join(),
-        sender_join = schema.sender_join(),
-        mailbox_join = schema.mailbox_join(),
-        global_join = schema.global_data_join(),
-        where_sql = clauses.join(" OR "),
-    );
-
-    let mut stmt = conn.prepare(&sql)?;
-    let message = stmt
-        .query_row(params_from_iter(params.iter().map(|p| p.as_ref())), |row| {
-            message_from_row(row)
-        })
-        .optional()
-        .context("failed to look up message")?;
-    Ok(message)
 }
 
 pub fn messages_for_write(
     conn: &Connection,
     id: Option<&str>,
     sender: Option<&str>,
+    from_exact: Option<&str>,
+    domain: Option<&str>,
     mailbox: Option<&str>,
+    max: usize,
 ) -> Result<Vec<Message>> {
-    if id.is_none() && sender.is_none() {
-        anyhow::bail!("provide --id or --sender");
+    if id.is_none() && sender.is_none() && from_exact.is_none() && domain.is_none() {
+        bail!("provide --id, --sender, --from-exact, or --domain");
     }
     if let Some(id) = id {
-        match lookup_message(conn, id)? {
-            Some(message) => {
-                if let Some(filter) = mailbox {
-                    if !mailbox_matches(message.mailbox.as_deref(), filter) {
-                        return Ok(Vec::new());
-                    }
-                }
-                Ok(vec![message])
+        let Some(message) = lookup_message(conn, id)? else {
+            return Ok(Vec::new());
+        };
+        if let Some(filter) = mailbox {
+            if !mailbox_path_matches(message.mailbox_path.as_deref(), filter) {
+                return Ok(Vec::new());
             }
-            None => Ok(Vec::new()),
         }
-    } else {
-        list_messages(
-            conn,
-            &ListOptions {
-                unread: false,
-                mailbox: mailbox.map(ToOwned::to_owned),
-                sender: sender.map(ToOwned::to_owned),
-                subject: None,
-                limit: 10_000,
-                include_deleted: false,
-            },
-        )
+        return Ok(vec![message]);
     }
+    let messages = list_messages(
+        conn,
+        &ListOptions {
+            unread: false,
+            mailbox: mailbox.map(ToOwned::to_owned),
+            sender: sender.map(ToOwned::to_owned),
+            from_exact: from_exact.map(ToOwned::to_owned),
+            domain: domain.map(ToOwned::to_owned),
+            subject: None,
+            limit: max.saturating_add(1),
+            include_deleted: false,
+        },
+    )?;
+    if messages.len() > max {
+        bail!("matched more than --max {max} messages; tighten filters or raise --max");
+    }
+    Ok(messages)
+}
+
+pub fn resolve_move_destination(
+    conn: &Connection,
+    sources: &[Message],
+    to: &str,
+) -> Result<Vec<ResolvedDestination>> {
+    let wanted = to.trim().trim_matches('/');
+    if wanted.is_empty() {
+        bail!("--to is required for move");
+    }
+    let boxes = list_mailboxes(conn)?;
+    let mut resolved = Vec::new();
+    let mut accounts: Vec<String> = sources.iter().filter_map(|m| m.account.clone()).collect();
+    accounts.sort();
+    accounts.dedup();
+    if accounts.is_empty() {
+        bail!("cannot resolve --to {wanted}: source messages have no account");
+    }
+    for account in accounts {
+        let matches: Vec<&Mailbox> = boxes
+            .iter()
+            .filter(|mb| mb.account.as_deref() == Some(account.as_str()))
+            .filter(|mb| mailbox_matches_destination(mb.name.as_deref(), wanted))
+            .collect();
+        let unique = unique_destination(&matches, wanted, &account)?;
+        resolved.push(ResolvedDestination {
+            account: account.clone(),
+            path: unique
+                .name
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("mailbox {} has no path", unique.url))?,
+            url: unique.url.clone(),
+        });
+    }
+    Ok(resolved)
+}
+
+fn mailbox_matches_destination(path: Option<&str>, wanted: &str) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    path.eq_ignore_ascii_case(wanted)
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.eq_ignore_ascii_case(wanted))
+}
+
+fn unique_destination<'a>(
+    matches: &[&'a Mailbox],
+    wanted: &str,
+    account: &str,
+) -> Result<&'a Mailbox> {
+    let exact: Vec<&&Mailbox> = matches
+        .iter()
+        .filter(|mb| {
+            mb.name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        })
+        .collect();
+    match exact.len() {
+        1 => return Ok(*exact[0]),
+        n if n > 1 => {
+            bail!(
+                "--to {wanted} is ambiguous in account {account}: {}",
+                names_of(matches)
+            )
+        }
+        _ => {}
+    }
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => bail!("no mailbox named {wanted} in account {account}"),
+        _ => bail!(
+            "--to {wanted} is ambiguous in account {account}: {}",
+            names_of(matches)
+        ),
+    }
+}
+
+fn names_of(matches: &[&Mailbox]) -> String {
+    matches
+        .iter()
+        .filter_map(|mb| mb.name.as_deref())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let date: Option<i64> = row.get(4)?;
+    let mailbox: Option<String> = empty_to_none(row.get::<_, Option<String>>(5)?);
+    let parsed = mailbox
+        .as_deref()
+        .map(parse_mailbox_url)
+        .unwrap_or(MailboxRef {
+            url: String::new(),
+            account: None,
+            path: None,
+        });
     Ok(Message {
         id: row.get(0)?,
         subject: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
         sender_name: empty_to_none(row.get::<_, Option<String>>(2)?),
         sender_address: empty_to_none(row.get::<_, Option<String>>(3)?),
         date: format_timestamp(date),
-        mailbox: empty_to_none(row.get::<_, Option<String>>(5)?),
+        mailbox,
+        account: parsed.account,
+        mailbox_path: parsed.path,
         read: int_bool(row.get(6)?),
         flagged: int_bool(row.get(7)?),
         deleted: int_bool(row.get(8)?),
@@ -390,6 +483,7 @@ fn empty_to_none(value: Option<String>) -> Option<String> {
 }
 
 fn message_filters(
+    conn: &Connection,
     schema: &Schema,
     opts: &ListOptions,
 ) -> Result<(String, Vec<Box<dyn rusqlite::ToSql>>)> {
@@ -397,27 +491,55 @@ fn message_filters(
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
     if !opts.include_deleted {
-        clauses.push(format!("({}) = 0", schema.deleted_expr()));
+        clauses.push(format!("({}) = 0", schema.deleted_expr()?));
     }
     if opts.unread {
-        clauses.push(format!("({}) = 0", schema.read_expr()));
+        clauses.push(format!("({}) = 0", schema.read_expr()?));
     }
     if let Some(mailbox) = &opts.mailbox {
-        if schema.has_table("mailboxes") {
-            clauses.push("mb.url LIKE ? ESCAPE '\\'".to_string());
-            params.push(Box::new(like_contains(mailbox)));
+        if !schema.has_table("mailboxes") || !schema.has_column("messages", "mailbox") {
+            bail!("--mailbox requires a mailboxes table and messages.mailbox");
         }
+        let ids = matching_mailbox_ids(conn, mailbox)?;
+        if ids.is_empty() {
+            clauses.push("0 = 1".to_string());
+        } else {
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            clauses.push(format!("m.mailbox IN ({placeholders})"));
+            for id in ids {
+                params.push(Box::new(id));
+            }
+        }
+    }
+    let needs_sender = opts.sender.is_some() || opts.from_exact.is_some() || opts.domain.is_some();
+    if needs_sender && (!schema.has_table("addresses") || !schema.has_column("messages", "sender"))
+    {
+        bail!(
+            "--sender, --from-exact, and --domain require an addresses table and messages.sender"
+        );
     }
     if let Some(sender) = &opts.sender {
-        if schema.has_table("addresses") {
-            clauses
-                .push("(a.address LIKE ? ESCAPE '\\' OR a.comment LIKE ? ESCAPE '\\')".to_string());
-            let pattern = like_contains(sender);
-            params.push(Box::new(pattern.clone()));
-            params.push(Box::new(pattern));
+        clauses.push("(a.address LIKE ? ESCAPE '\\' OR a.comment LIKE ? ESCAPE '\\')".to_string());
+        let pattern = like_contains(sender);
+        params.push(Box::new(pattern.clone()));
+        params.push(Box::new(pattern));
+    }
+    if let Some(from_exact) = &opts.from_exact {
+        clauses.push("LOWER(a.address) = LOWER(?)".to_string());
+        params.push(Box::new(from_exact.trim().to_string()));
+    }
+    if let Some(domain) = &opts.domain {
+        let domain = domain.trim().trim_start_matches('@').to_string();
+        if domain.is_empty() || domain.contains('@') {
+            bail!("--domain should be a domain name such as example.com");
         }
+        clauses.push("LOWER(SUBSTR(a.address, INSTR(a.address, '@') + 1)) = LOWER(?)".to_string());
+        params.push(Box::new(domain));
     }
     if let Some(subject) = &opts.subject {
+        if !schema.has_column("messages", "subject") && !schema.has_table("subjects") {
+            bail!("--subject requires a subject column or subjects table");
+        }
         let expr = schema.subject_select();
         clauses.push(format!("{expr} LIKE ? ESCAPE '\\'"));
         params.push(Box::new(like_contains(subject)));
@@ -431,50 +553,21 @@ fn message_filters(
     Ok((where_sql, params))
 }
 
-pub fn parse_mailbox_url(url: &str) -> (Option<String>, Option<String>) {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return (None, None);
-    }
-    let rest = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
-    let (account, path) = match rest.split_once('/') {
-        Some((account, path)) => (account, Some(path)),
-        None => (rest, None),
-    };
-    let account = if account.is_empty() {
-        None
-    } else {
-        Some(account.to_string())
-    };
-    let name = path.map(urlencoding_loose).filter(|s| !s.is_empty());
-    (account, name)
+fn matching_mailbox_ids(conn: &Connection, filter: &str) -> Result<Vec<i64>> {
+    list_mailboxes(conn)?
+        .into_iter()
+        .filter(|mb| mailbox_path_matches(mb.name.as_deref(), filter))
+        .map(|mb| Ok(mb.id))
+        .collect()
 }
 
-fn urlencoding_loose(path: &str) -> String {
-    let mut out = String::new();
-    let bytes = path.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) =
-                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
-            {
-                out.push(value as char);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
+pub fn skip_reason(action: &str, message: &Message) -> Option<&'static str> {
+    let kind = mailbox_kind(message.mailbox_path.as_deref());
+    match (action, kind) {
+        ("trash", MailboxKind::Trash) => Some("already in Trash"),
+        ("junk", MailboxKind::Junk) => Some("already in Junk"),
+        _ => None,
     }
-    out
-}
-
-fn mailbox_matches(url: Option<&str>, filter: &str) -> bool {
-    url.is_some_and(|url| url.to_lowercase().contains(&filter.to_lowercase()))
 }
 
 #[cfg(test)]
@@ -482,13 +575,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_imap_mailbox_urls() {
-        let (account, name) = parse_mailbox_url("imap://am@imap.mail.me.com/INBOX");
-        assert_eq!(account.as_deref(), Some("am@imap.mail.me.com"));
-        assert_eq!(name.as_deref(), Some("INBOX"));
-
-        let (account, name) = parse_mailbox_url("imap://user@gmail.com/[Gmail]/Sent%20Mail");
-        assert_eq!(account.as_deref(), Some("user@gmail.com"));
-        assert_eq!(name.as_deref(), Some("[Gmail]/Sent Mail"));
+    fn mailbox_destination_prefers_exact_path() {
+        assert!(mailbox_matches_destination(Some("Archive"), "Archive"));
+        assert!(mailbox_matches_destination(
+            Some("INBOX/Archive"),
+            "Archive"
+        ));
+        assert!(!mailbox_matches_destination(
+            Some("INBOX"),
+            "INBOX/Receipts"
+        ));
     }
 }

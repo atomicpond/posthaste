@@ -10,4 +10,4 @@ pub use db::{
     SenderGroup, SenderOptions,
 };
 pub use emlx::{parse_emlx, parse_rfc822, ReadMessage};
-pub use paths::{default_envelope_index, find_emlx, open_readonly, MailPathError};
+pub use paths::{default_envelope_index, find_emlx, open_readonly, parse_mailbox_url, MailboxRef};

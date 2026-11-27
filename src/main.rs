@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use posthaste::actions::{run_write, OsascriptRunner, ScriptRunner, WriteAction, WriteRequest};
-use posthaste::emlx::{merge_read, parse_emlx_file, parse_rfc822, ReadMessage};
+use posthaste::actions::{
+    read_via_mail, run_write, OsascriptRunner, WriteAction, WriteRequest, DEFAULT_MAX,
+};
+use posthaste::emlx::{merge_read, parse_emlx_file, parse_rfc822, ParsedMailData, ReadMessage};
 use posthaste::paths::{default_envelope_index, envelope_version_root, find_emlx, open_readonly};
 use posthaste::{
     list_mailboxes, list_messages, list_senders, lookup_message, ListOptions, SenderOptions,
@@ -38,7 +40,7 @@ enum Command {
     /// Group messages by sender address
     Senders(SenderArgs),
     /// Read one message, including unsubscribe headers and a text body
-    Read { id: String },
+    Read(ReadArgs),
     /// Mark messages as read (dry-run unless --apply)
     MarkRead(WriteArgs),
     /// Mark messages as unread (dry-run unless --apply)
@@ -56,12 +58,18 @@ struct ListArgs {
     /// Only unread messages
     #[arg(long)]
     unread: bool,
-    /// Filter by mailbox URL or name substring
+    /// Exact mailbox path, such as INBOX or INBOX/Receipts
     #[arg(long)]
     mailbox: Option<String>,
     /// Filter by sender name or address substring
     #[arg(long)]
     sender: Option<String>,
+    /// Match this sender address exactly (case-insensitive)
+    #[arg(long)]
+    from_exact: Option<String>,
+    /// Match senders in this domain (example.com)
+    #[arg(long)]
+    domain: Option<String>,
     /// Filter by subject substring
     #[arg(long)]
     subject: Option<String>,
@@ -75,9 +83,18 @@ struct SenderArgs {
     /// Only count unread messages
     #[arg(long)]
     unread: bool,
-    /// Filter by mailbox URL or name substring
+    /// Exact mailbox path, such as INBOX or INBOX/Receipts
     #[arg(long)]
     mailbox: Option<String>,
+    /// Filter by sender name or address substring
+    #[arg(long)]
+    sender: Option<String>,
+    /// Match this sender address exactly (case-insensitive)
+    #[arg(long)]
+    from_exact: Option<String>,
+    /// Match senders in this domain (example.com)
+    #[arg(long)]
+    domain: Option<String>,
     /// Maximum number of senders to return [default: 50]
     #[arg(long, default_value_t = 50)]
     limit: usize,
@@ -86,17 +103,35 @@ struct SenderArgs {
     min_count: i64,
 }
 
+#[derive(Args, Debug)]
+struct ReadArgs {
+    /// Message ROWID or RFC Message-ID
+    id: String,
+    /// Fall back to Mail.app for the RFC 822 source if the .emlx file is missing
+    #[arg(long)]
+    via_mail: bool,
+}
+
 #[derive(Args, Debug, Clone)]
 struct WriteArgs {
-    /// Message ROWID, remote_id, message_id, or RFC Message-ID
+    /// Message ROWID or RFC Message-ID
     #[arg(long)]
     id: Option<String>,
     /// Match by sender name or address substring
     #[arg(long)]
     sender: Option<String>,
-    /// Limit matches to a mailbox URL or name substring
+    /// Match this sender address exactly (case-insensitive)
+    #[arg(long)]
+    from_exact: Option<String>,
+    /// Match senders in this domain (example.com)
+    #[arg(long)]
+    domain: Option<String>,
+    /// Exact mailbox path, such as INBOX or INBOX/Receipts
     #[arg(long)]
     mailbox: Option<String>,
+    /// Maximum messages to change [default: 500]
+    #[arg(long, default_value_t = DEFAULT_MAX)]
+    max: usize,
     /// Apply the change in Mail.app. Without this flag, prints a dry-run preview.
     #[arg(long)]
     apply: bool,
@@ -104,7 +139,7 @@ struct WriteArgs {
 
 #[derive(Args, Debug, Clone)]
 struct MoveArgs {
-    /// Destination mailbox name or substring
+    /// Destination mailbox path (exact unique match in the same account)
     #[arg(long = "to", required = true)]
     destination: String,
     #[command(flatten)]
@@ -112,14 +147,18 @@ struct MoveArgs {
 }
 
 fn main() {
-    if let Err(err) = run() {
-        let payload = serde_json::json!({ "error": format!("{err:#}") });
-        eprintln!("{payload}");
-        std::process::exit(1);
-    }
+    let code = match run() {
+        Ok(code) => code,
+        Err(err) => {
+            let payload = serde_json::json!({ "error": format!("{err:#}") });
+            eprintln!("{payload}");
+            1
+        }
+    };
+    std::process::exit(code);
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<i32> {
     let cli = Cli::parse();
     let db_path = match &cli.db {
         Some(path) => path.clone(),
@@ -128,7 +167,10 @@ fn run() -> Result<()> {
     let conn = open_readonly(&db_path)?;
 
     match cli.command {
-        Command::Mailboxes => print_json(&list_mailboxes(&conn)?, cli.pretty)?,
+        Command::Mailboxes => {
+            print_json(&list_mailboxes(&conn)?, cli.pretty)?;
+            Ok(0)
+        }
         Command::List(args) => {
             let messages = list_messages(
                 &conn,
@@ -136,12 +178,15 @@ fn run() -> Result<()> {
                     unread: args.unread,
                     mailbox: args.mailbox,
                     sender: args.sender,
+                    from_exact: args.from_exact,
+                    domain: args.domain,
                     subject: args.subject,
                     limit: args.limit,
                     include_deleted: false,
                 },
             )?;
             print_json(&messages, cli.pretty)?;
+            Ok(0)
         }
         Command::Senders(args) => {
             let senders = list_senders(
@@ -149,209 +194,146 @@ fn run() -> Result<()> {
                 &SenderOptions {
                     unread: args.unread,
                     mailbox: args.mailbox,
+                    sender: args.sender,
+                    from_exact: args.from_exact,
+                    domain: args.domain,
                     limit: args.limit,
                     min_count: args.min_count,
                     include_deleted: false,
                 },
             )?;
             print_json(&senders, cli.pretty)?;
+            Ok(0)
         }
-        Command::Read { id } => {
-            let message = read_one(&conn, &db_path, &id)?;
+        Command::Read(args) => {
+            let message = read_one(&conn, &db_path, &args.id, args.via_mail)?;
             print_json(&message, cli.pretty)?;
+            Ok(0)
         }
-        Command::MarkRead(args) => write_cmd(&conn, WriteAction::MarkRead, args, None, cli.pretty)?,
-        Command::MarkUnread(args) => {
-            write_cmd(&conn, WriteAction::MarkUnread, args, None, cli.pretty)?
-        }
+        Command::MarkRead(args) => write_cmd(
+            &conn,
+            &db_path,
+            WriteAction::MarkRead,
+            args,
+            None,
+            cli.pretty,
+        ),
+        Command::MarkUnread(args) => write_cmd(
+            &conn,
+            &db_path,
+            WriteAction::MarkUnread,
+            args,
+            None,
+            cli.pretty,
+        ),
         Command::Move(args) => write_cmd(
             &conn,
+            &db_path,
             WriteAction::Move,
             args.write,
             Some(args.destination),
             cli.pretty,
-        )?,
-        Command::Trash(args) => write_cmd(&conn, WriteAction::Trash, args, None, cli.pretty)?,
-        Command::Junk(args) => write_cmd(&conn, WriteAction::Junk, args, None, cli.pretty)?,
+        ),
+        Command::Trash(args) => {
+            write_cmd(&conn, &db_path, WriteAction::Trash, args, None, cli.pretty)
+        }
+        Command::Junk(args) => {
+            write_cmd(&conn, &db_path, WriteAction::Junk, args, None, cli.pretty)
+        }
     }
-    Ok(())
 }
 
 fn write_cmd(
     conn: &Connection,
+    db_path: &Path,
     action: WriteAction,
     args: WriteArgs,
     destination: Option<String>,
     pretty: bool,
-) -> Result<()> {
+) -> Result<i32> {
     let result = run_write(
         conn,
         &WriteRequest {
             action,
             id: args.id,
             sender: args.sender,
+            from_exact: args.from_exact,
+            domain: args.domain,
             mailbox: args.mailbox,
             destination,
             apply: args.apply,
+            max: args.max,
+            db_path: Some(db_path.to_path_buf()),
         },
         &OsascriptRunner,
     )?;
-    print_json(&result, pretty)
+    print_json(&result, pretty)?;
+    if !result.dry_run && !result.is_complete_success() {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
 }
 
-fn read_one(conn: &Connection, db_path: &Path, id: &str) -> Result<ReadMessage> {
+fn read_one(conn: &Connection, db_path: &Path, id: &str, via_mail: bool) -> Result<ReadMessage> {
     let message =
         lookup_message(conn, id)?.with_context(|| format!("no message found for {id}"))?;
-    let mut ids = vec![message.id];
-    if let Some(remote_id) = message.remote_id {
-        ids.push(remote_id);
-    }
-    if let Some(message_id) = message.message_id {
-        ids.push(message_id);
-    }
-
     if let Some(root) = envelope_version_root(db_path) {
-        if let Some(path) = find_emlx(&root, &ids)? {
-            let parsed = parse_emlx_file(&path)?;
-            return Ok(merge_read(message, parsed, "emlx", Some(&path)));
+        if let Some(url) = message.mailbox.as_deref() {
+            match find_emlx(&root, message.id, url) {
+                Ok(Some(path)) => {
+                    let parsed = parse_emlx_file(&path)?;
+                    return Ok(merge_read(message, parsed, "emlx", Some(&path)));
+                }
+                Ok(None) => {}
+                Err(err) if !via_mail => {
+                    return Ok(merge_read(
+                        message,
+                        ParsedMailData {
+                            body: Some(format!("body unavailable: {err:#}")),
+                            ..ParsedMailData::default()
+                        },
+                        "index",
+                        None,
+                    ));
+                }
+                Err(_) => {}
+            }
         }
     }
 
-    if let Some(header) = message.message_id_header.clone() {
-        match read_via_osascript(&header) {
-            Ok(source) if !source.trim().is_empty() => {
-                let parsed = parse_rfc822(source.as_bytes())?;
-                return Ok(merge_read(message, parsed, "osascript", None));
-            }
-            Ok(_) => {}
-            Err(err) => {
-                let mut fallback = merge_read(
-                    message,
-                    posthaste::emlx::ParsedMail {
-                        subject: None,
-                        sender_name: None,
-                        sender_address: None,
-                        date: None,
-                        message_id_header: None,
-                        list_unsubscribe: None,
-                        list_unsubscribe_post: None,
-                        body: None,
-                        body_truncated: false,
-                    },
-                    "index",
-                    None,
-                );
-                fallback.body = Some(format!("body unavailable: {err:#}"));
-                return Ok(fallback);
-            }
-        }
+    if via_mail {
+        let account = message
+            .account
+            .as_deref()
+            .context("message has no account for --via-mail")?;
+        let mailbox_path = message
+            .mailbox_path
+            .as_deref()
+            .context("message has no mailbox path for --via-mail")?;
+        let header = message
+            .message_id_header
+            .as_deref()
+            .context("message has no RFC Message-ID for --via-mail")?;
+        let source = read_via_mail(&OsascriptRunner, account, mailbox_path, header)?;
+        let parsed = parse_rfc822(source.as_bytes())?;
+        return Ok(merge_read(message, parsed, "osascript", None));
     }
 
     Ok(merge_read(
         message,
-        posthaste::emlx::ParsedMail {
-            subject: None,
-            sender_name: None,
-            sender_address: None,
-            date: None,
-            message_id_header: None,
-            list_unsubscribe: None,
-            list_unsubscribe_post: None,
-            body: None,
-            body_truncated: false,
-        },
+        ParsedMailData::default(),
         "index",
         None,
     ))
 }
 
-const MAIL_READ_SCRIPT: &str = r#"on run argv
-  if (count of argv) < 1 then error "missing message id"
-  set mid to item 1 of argv
-  tell application "Mail"
-    repeat with acc in accounts
-      set boxes to my allMailboxes(acc)
-      repeat with mb in boxes
-        try
-          set hits to (every message of mb whose message id is mid)
-          if (count of hits) > 0 then
-            set theMsg to item 1 of hits
-            set src to ""
-            try
-              set src to source of theMsg
-            end try
-            if src is "" then
-              try
-                set src to content of theMsg
-              end try
-            end if
-            return src
-          end if
-        end try
-      end repeat
-    end repeat
-  end tell
-  error "message not found"
-end run
-
-on flattenMailboxes(boxes)
-  tell application "Mail"
-    set acc to {}
-    repeat with mb in boxes
-      set end of acc to mb
-      try
-        set acc to acc & my flattenMailboxes(mailboxes of mb)
-      end try
-    end repeat
-    return acc
-  end tell
-end flattenMailboxes
-
-on allMailboxes(acc)
-  tell application "Mail"
-    set boxes to {}
-    try
-      set end of boxes to inbox of acc
-    end try
-    try
-      set end of boxes to junk mailbox of acc
-    end try
-    try
-      set end of boxes to drafts mailbox of acc
-    end try
-    try
-      set end of boxes to sent mailbox of acc
-    end try
-    try
-      set end of boxes to trash mailbox of acc
-    end try
-    try
-      set boxes to boxes & my flattenMailboxes(mailboxes of acc)
-    end try
-    return boxes
-  end tell
-end allMailboxes
-"#;
-
-fn read_via_osascript(message_id_header: &str) -> Result<String> {
-    let runner = OsascriptRunner;
-    let mut last_err = None;
-    for variant in posthaste::schema::header_variants(message_id_header) {
-        match runner.run(MAIL_READ_SCRIPT, &[variant]) {
-            Ok(src) => return Ok(src),
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("message not found in Mail.app")))
-}
-
 fn print_json<T: serde::Serialize>(value: &T, pretty: bool) -> Result<()> {
     if pretty {
         serde_json::to_writer_pretty(std::io::stdout(), value)?;
-        println!();
     } else {
         serde_json::to_writer(std::io::stdout(), value)?;
-        println!();
     }
+    println!();
     Ok(())
 }
