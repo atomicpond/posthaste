@@ -143,68 +143,54 @@ end findAccount
 
 on mailboxFromPath(acc, mailboxPath)
   if mailboxPath is "" then return missing value
-  tell application "Mail"
-    if my ciEqual(mailboxPath, "INBOX") or my ciEqual(mailboxPath, "Inbox") then
-      try
-        return inbox of acc
-      end try
-    end if
-    if my ciEqual(mailboxPath, "Trash") or my ciEqual(mailboxPath, "Deleted Messages") or my ciEqual(mailboxPath, "Deleted Items") then
-      try
-        return trash mailbox of acc
-      end try
-    end if
-    if my ciEqual(mailboxPath, "Junk") or my ciEqual(mailboxPath, "Spam") then
-      try
-        return junk mailbox of acc
-      end try
-    end if
-    if my ciEqual(mailboxPath, "Sent") or my ciEqual(mailboxPath, "Sent Messages") or my ciEqual(mailboxPath, "Sent Mail") then
-      try
-        return sent mailbox of acc
-      end try
-    end if
-    if my ciEqual(mailboxPath, "Drafts") then
-      try
-        return drafts mailbox of acc
-      end try
-    end if
-    set AppleScript's text item delimiters to "/"
-    set parts to text items of mailboxPath
-    set AppleScript's text item delimiters to ""
-    if (count of parts) is 0 then return missing value
-    set firstPart to item 1 of parts
-    set current to missing value
-    if my ciEqual(firstPart, "INBOX") or my ciEqual(firstPart, "Inbox") then
-      try
-        set current to inbox of acc
-      end try
-      if (count of parts) is 1 then return current
-      set parts to items 2 thru -1 of parts
-    else
-      set current to my childMailbox(mailboxes of acc, firstPart)
-      if current is missing value then return missing value
-      if (count of parts) is 1 then return current
-      set parts to items 2 thru -1 of parts
-    end if
-    repeat with partName in parts
-      if current is missing value then return missing value
-      set current to my childMailbox(mailboxes of current, partName as text)
-    end repeat
-    return current
-  end tell
+  set AppleScript's text item delimiters to "/"
+  set parts to text items of mailboxPath
+  set AppleScript's text item delimiters to ""
+  if (count of parts) is 0 then return missing value
+  set current to acc
+  repeat with partName in parts
+    set current to my childMailboxOf(current, partName as text)
+    if current is missing value then return missing value
+  end repeat
+  return current
 end mailboxFromPath
 
-on childMailbox(boxes, wanted)
+on mailboxFallbackNames(wanted)
+  if my ciEqual(wanted, "INBOX") or my ciEqual(wanted, "Inbox") then return {"INBOX", "Inbox"}
+  if my ciEqual(wanted, "Trash") or my ciEqual(wanted, "Deleted Messages") or my ciEqual(wanted, "Deleted Items") then return {"Trash", "Deleted Messages", "Deleted Items"}
+  if my ciEqual(wanted, "Junk") or my ciEqual(wanted, "Spam") then return {"Junk", "Spam"}
+  if my ciEqual(wanted, "Sent") or my ciEqual(wanted, "Sent Messages") or my ciEqual(wanted, "Sent Mail") then return {"Sent", "Sent Messages", "Sent Mail"}
+  if my ciEqual(wanted, "Drafts") then return {"Drafts"}
+  return {}
+end mailboxFallbackNames
+
+on childMailboxOf(holder, wanted)
   tell application "Mail"
-    repeat with mb in boxes
-      try
-        if my ciEqual(name of mb, wanted) then return mb
-      end try
-    end repeat
+    try
+      set mb to mailbox (wanted) of holder
+      set mbName to name of mb
+      return mb
+    end try
+    try
+      repeat with mb in mailboxes of holder
+        try
+          if my ciEqual(name of mb, wanted) then return mb
+        end try
+      end repeat
+    end try
   end tell
+  set fallbackNames to my mailboxFallbackNames(wanted)
+  repeat with fallbackName in fallbackNames
+    tell application "Mail"
+      try
+        set mb to mailbox (fallbackName as text) of holder
+        set mbName to name of mb
+        return mb
+      end try
+    end tell
+  end repeat
   return missing value
-end childMailbox
+end childMailboxOf
 
 on findMessage(mb, msgId)
   tell application "Mail"
@@ -294,48 +280,54 @@ end findAccount
 
 on mailboxFromPath(acc, mailboxPath)
   if mailboxPath is "" then return missing value
-  tell application "Mail"
-    if my ciEqual(mailboxPath, "INBOX") or my ciEqual(mailboxPath, "Inbox") then
-      try
-        return inbox of acc
-      end try
-    end if
-    set AppleScript's text item delimiters to "/"
-    set parts to text items of mailboxPath
-    set AppleScript's text item delimiters to ""
-    if (count of parts) is 0 then return missing value
-    set firstPart to item 1 of parts
-    set current to missing value
-    if my ciEqual(firstPart, "INBOX") or my ciEqual(firstPart, "Inbox") then
-      try
-        set current to inbox of acc
-      end try
-      if (count of parts) is 1 then return current
-      set parts to items 2 thru -1 of parts
-    else
-      set current to my childMailbox(mailboxes of acc, firstPart)
-      if current is missing value then return missing value
-      if (count of parts) is 1 then return current
-      set parts to items 2 thru -1 of parts
-    end if
-    repeat with partName in parts
-      if current is missing value then return missing value
-      set current to my childMailbox(mailboxes of current, partName as text)
-    end repeat
-    return current
-  end tell
+  set AppleScript's text item delimiters to "/"
+  set parts to text items of mailboxPath
+  set AppleScript's text item delimiters to ""
+  if (count of parts) is 0 then return missing value
+  set current to acc
+  repeat with partName in parts
+    set current to my childMailboxOf(current, partName as text)
+    if current is missing value then return missing value
+  end repeat
+  return current
 end mailboxFromPath
 
-on childMailbox(boxes, wanted)
+on mailboxFallbackNames(wanted)
+  if my ciEqual(wanted, "INBOX") or my ciEqual(wanted, "Inbox") then return {"INBOX", "Inbox"}
+  if my ciEqual(wanted, "Trash") or my ciEqual(wanted, "Deleted Messages") or my ciEqual(wanted, "Deleted Items") then return {"Trash", "Deleted Messages", "Deleted Items"}
+  if my ciEqual(wanted, "Junk") or my ciEqual(wanted, "Spam") then return {"Junk", "Spam"}
+  if my ciEqual(wanted, "Sent") or my ciEqual(wanted, "Sent Messages") or my ciEqual(wanted, "Sent Mail") then return {"Sent", "Sent Messages", "Sent Mail"}
+  if my ciEqual(wanted, "Drafts") then return {"Drafts"}
+  return {}
+end mailboxFallbackNames
+
+on childMailboxOf(holder, wanted)
   tell application "Mail"
-    repeat with mb in boxes
-      try
-        if my ciEqual(name of mb, wanted) then return mb
-      end try
-    end repeat
+    try
+      set mb to mailbox (wanted) of holder
+      set mbName to name of mb
+      return mb
+    end try
+    try
+      repeat with mb in mailboxes of holder
+        try
+          if my ciEqual(name of mb, wanted) then return mb
+        end try
+      end repeat
+    end try
   end tell
+  set fallbackNames to my mailboxFallbackNames(wanted)
+  repeat with fallbackName in fallbackNames
+    tell application "Mail"
+      try
+        set mb to mailbox (fallbackName as text) of holder
+        set mbName to name of mb
+        return mb
+      end try
+    end tell
+  end repeat
   return missing value
-end childMailbox
+end childMailboxOf
 
 on findMessage(mb, msgId)
   tell application "Mail"
@@ -777,9 +769,13 @@ mod tests {
         assert!(MAIL_ACTION_SCRIPT.contains("id of acc as text"));
         assert!(MAIL_ACTION_SCRIPT.contains("first message of mb whose id is"));
         assert!(!MAIL_ACTION_SCRIPT.contains("whose message id is"));
+        assert!(MAIL_ACTION_SCRIPT.contains("mailbox (wanted) of holder"));
+        assert!(!MAIL_ACTION_SCRIPT.contains("inbox of acc"));
         assert!(MAIL_READ_SCRIPT.contains("id of acc as text"));
         assert!(MAIL_READ_SCRIPT.contains("first message of mb whose id is"));
         assert!(!MAIL_READ_SCRIPT.contains("whose message id is"));
+        assert!(MAIL_READ_SCRIPT.contains("mailbox (wanted) of holder"));
+        assert!(!MAIL_READ_SCRIPT.contains("inbox of acc"));
         assert!(!MAIL_ACTION_SCRIPT.contains("news@deals.example"));
     }
 
