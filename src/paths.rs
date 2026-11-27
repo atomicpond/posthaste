@@ -388,6 +388,28 @@ fn emlx_in_mbox(mbox: &Path, names: &[String]) -> Option<PathBuf> {
             }
         }
     }
+    walk_named(mbox, names)
+}
+
+fn walk_named(root: &Path, names: &[String]) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if names.iter().any(|candidate| candidate == name) {
+                    return Some(path);
+                }
+            }
+        } else if ft.is_dir() {
+            if let Some(found) = walk_named(&path, names) {
+                return Some(found);
+            }
+        }
+    }
     None
 }
 
@@ -476,6 +498,23 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("42.emlx"), b"wrong\n").unwrap();
         let found = find_emlx(&root, 42, "imap://user@example.com/INBOX")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn finds_emlx_in_uuid_data_messages_layout() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("V10");
+        let account = "D75484F7-B302-4366-ABA9-C26AB24C0163";
+        let messages = root.join(format!(
+            "{account}/INBOX.mbox/9B4FE6AF-C29F-49DF-9E8A-D3DC8F55CB1D/Data/4/1/Messages"
+        ));
+        fs::create_dir_all(&messages).unwrap();
+        let expected = messages.join("14803.emlx");
+        fs::write(&expected, b"0\n").unwrap();
+        let found = find_emlx(&root, 14803, &format!("imap://{account}/INBOX"))
             .unwrap()
             .unwrap();
         assert_eq!(found, expected);
