@@ -321,6 +321,9 @@ pub fn messages_for_write(
         bail!("provide --id, --sender, --from-exact, or --domain");
     }
     if let Some(id) = id {
+        if sender.is_some() || from_exact.is_some() || domain.is_some() {
+            bail!("--id cannot be combined with --sender, --from-exact, or --domain");
+        }
         let Some(message) = lookup_message(conn, id)? else {
             return Ok(Vec::new());
         };
@@ -519,12 +522,18 @@ fn message_filters(
         );
     }
     if let Some(sender) = &opts.sender {
+        if sender.trim().is_empty() {
+            bail!("--sender must not be empty");
+        }
         clauses.push("(a.address LIKE ? ESCAPE '\\' OR a.comment LIKE ? ESCAPE '\\')".to_string());
         let pattern = like_contains(sender);
         params.push(Box::new(pattern.clone()));
         params.push(Box::new(pattern));
     }
     if let Some(from_exact) = &opts.from_exact {
+        if from_exact.trim().is_empty() {
+            bail!("--from-exact must not be empty");
+        }
         clauses.push("LOWER(a.address) = LOWER(?)".to_string());
         params.push(Box::new(from_exact.trim().to_string()));
     }

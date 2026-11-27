@@ -115,7 +115,7 @@ struct ReadArgs {
 #[derive(Args, Debug, Clone)]
 struct WriteArgs {
     /// Message ROWID or RFC Message-ID
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["sender", "from_exact", "domain"])]
     id: Option<String>,
     /// Match by sender name or address substring
     #[arg(long)]
@@ -210,42 +210,24 @@ fn run() -> Result<i32> {
             print_json(&message, cli.pretty)?;
             Ok(0)
         }
-        Command::MarkRead(args) => write_cmd(
-            &conn,
-            &db_path,
-            WriteAction::MarkRead,
-            args,
-            None,
-            cli.pretty,
-        ),
-        Command::MarkUnread(args) => write_cmd(
-            &conn,
-            &db_path,
-            WriteAction::MarkUnread,
-            args,
-            None,
-            cli.pretty,
-        ),
+        Command::MarkRead(args) => write_cmd(&conn, WriteAction::MarkRead, args, None, cli.pretty),
+        Command::MarkUnread(args) => {
+            write_cmd(&conn, WriteAction::MarkUnread, args, None, cli.pretty)
+        }
         Command::Move(args) => write_cmd(
             &conn,
-            &db_path,
             WriteAction::Move,
             args.write,
             Some(args.destination),
             cli.pretty,
         ),
-        Command::Trash(args) => {
-            write_cmd(&conn, &db_path, WriteAction::Trash, args, None, cli.pretty)
-        }
-        Command::Junk(args) => {
-            write_cmd(&conn, &db_path, WriteAction::Junk, args, None, cli.pretty)
-        }
+        Command::Trash(args) => write_cmd(&conn, WriteAction::Trash, args, None, cli.pretty),
+        Command::Junk(args) => write_cmd(&conn, WriteAction::Junk, args, None, cli.pretty),
     }
 }
 
 fn write_cmd(
     conn: &Connection,
-    db_path: &Path,
     action: WriteAction,
     args: WriteArgs,
     destination: Option<String>,
@@ -263,7 +245,6 @@ fn write_cmd(
             destination,
             apply: args.apply,
             max: args.max,
-            db_path: Some(db_path.to_path_buf()),
         },
         &OsascriptRunner,
     )?;
@@ -287,15 +268,9 @@ fn read_one(conn: &Connection, db_path: &Path, id: &str, via_mail: bool) -> Resu
                 }
                 Ok(None) => {}
                 Err(err) if !via_mail => {
-                    return Ok(merge_read(
-                        message,
-                        ParsedMailData {
-                            body: Some(format!("body unavailable: {err:#}")),
-                            ..ParsedMailData::default()
-                        },
-                        "index",
-                        None,
-                    ));
+                    return Err(
+                        err.context(format!("cannot read the body of message {}", message.id))
+                    );
                 }
                 Err(_) => {}
             }
@@ -332,4 +307,34 @@ fn print_json<T: serde::Serialize>(value: &T, pretty: bool) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_conflicts_with_sender_filters() {
+        for filter in ["--sender", "--from-exact", "--domain"] {
+            let err = Cli::try_parse_from(["posthaste", "trash", "--id", "1", filter, "x.example"])
+                .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        for cmd in ["mark-read", "mark-unread", "trash", "junk"] {
+            assert!(
+                Cli::try_parse_from(["posthaste", cmd, "--id", "1", "--mailbox", "INBOX"]).is_ok()
+            );
+        }
+        assert!(Cli::try_parse_from([
+            "posthaste",
+            "move",
+            "--to",
+            "Archive",
+            "--id",
+            "1",
+            "--domain",
+            "x.example"
+        ])
+        .is_err());
+    }
 }

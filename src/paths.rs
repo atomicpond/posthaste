@@ -115,33 +115,23 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
         return Err(err).with_context(|| format!("cannot access {}", path.display()));
     }
 
-    let attempts = [
-        format!("file:{}?mode=ro", path_to_uri(path)),
-        format!("file:{}?mode=ro&nolock=1", path_to_uri(path)),
-    ];
+    // WAL-mode Envelope Index opens read-only while Mail is writing; nolock=1 cannot open WAL databases.
+    let uri = format!("file:{}?mode=ro", path_to_uri(path));
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-    let mut last_err: Option<anyhow::Error> = None;
-    for uri in attempts {
-        match Connection::open_with_flags(&uri, flags) {
-            Ok(conn) => {
-                let _ = conn.busy_timeout(Duration::from_millis(2000));
-                match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
-                    row.get::<_, i64>(0)
-                }) {
-                    Ok(_) => return Ok(conn),
-                    Err(err) => last_err = Some(err.into()),
-                }
-            }
-            Err(err) => last_err = Some(err.into()),
-        }
-    }
-    match last_err {
-        Some(err) => Err(err).context(format!(
+    let context = || {
+        format!(
             "could not open Envelope Index at {} in read-only mode",
             path.display()
-        )),
-        None => bail!("could not open Envelope Index at {}", path.display()),
-    }
+        )
+    };
+    let conn = Connection::open_with_flags(&uri, flags).with_context(context)?;
+    conn.busy_timeout(Duration::from_millis(2000))
+        .with_context(context)?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .with_context(context)?;
+    Ok(conn)
 }
 
 pub fn path_to_uri(path: &Path) -> String {
@@ -354,22 +344,11 @@ fn resolve_mbox_dir(account_dir: &Path, mailbox_path: &str) -> Option<PathBuf> {
 
 fn walk_mbox_parts(root: &Path, parts: &[&str]) -> Option<PathBuf> {
     let mut current = root.to_path_buf();
-    for (i, part) in parts.iter().enumerate() {
+    for part in parts {
         let candidates = [current.join(format!("{part}.mbox")), current.join(part)];
-        let mut next = None;
-        for candidate in candidates {
-            if candidate.is_dir() {
-                next = Some(candidate);
-                break;
-            }
-        }
-        if let Some(dir) = next {
-            current = dir;
-        } else if i == parts.len() - 1 {
-            return None;
-        } else {
-            return None;
-        }
+        current = candidates
+            .into_iter()
+            .find(|candidate| candidate.is_dir())?;
     }
     Some(current)
 }

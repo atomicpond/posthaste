@@ -81,7 +81,7 @@ Returns metadata, `list_unsubscribe` / `list_unsubscribe_post` (http, https, or 
 
 `mark-read`, `mark-unread`, `move`, `trash`, and `junk` all default to a **dry-run preview**. They print the messages that would be affected and do not change anything unless you pass `--apply`.
 
-Select messages with `--id <id>`, `--sender <substr>`, `--from-exact <address>`, or `--domain <domain>`. Optionally narrow with `--mailbox <path>`. `--apply` is capped at `--max` messages (default 500).
+Select messages with `--id <id>`, `--sender <substr>`, `--from-exact <address>`, or `--domain <domain>`. `--id` cannot be combined with the sender filters, and `--sender` and `--from-exact` must not be empty. Optionally narrow with `--mailbox <path>`. `--apply` is capped at `--max` messages (default 500).
 
 ```bash
 posthaste junk --sender deals.example --mailbox INBOX
@@ -100,6 +100,6 @@ posthaste trash --id 12345 --apply
 
 ## Notes
 
-- If Mail.app has the database open, posthaste opens it read-only with a busy timeout, then `nolock=1` if needed.
+- If Mail.app has the database open, posthaste opens it read-only with a busy timeout.
 - Schema differences across Mail versions are detected at runtime. Missing tables needed by a filter are reported as errors instead of being ignored.
 - Write commands require Mail.app and may open it.

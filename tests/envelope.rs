@@ -193,7 +193,6 @@ fn write_req(action: WriteAction, apply: bool) -> WriteRequest {
         destination: None,
         apply,
         max: 500,
-        db_path: None,
     }
 }
 
@@ -505,7 +504,7 @@ fn apply_targets_exact_rowids_and_reports_partial_failure() {
     impl ScriptRunner for CaptureRunner {
         fn run(&self, script: &str, args: &[String]) -> anyhow::Result<String> {
             *self.0.lock().unwrap() = (script.to_string(), args.to_vec());
-            let rowid = args.iter().rev().nth(1).cloned().unwrap_or_default();
+            let rowid = args.last().cloned().unwrap_or_default();
             Ok(format!("changed {rowid}\nfailed 3 not found in Mail\n"))
         }
     }
@@ -525,10 +524,7 @@ fn apply_targets_exact_rowids_and_reports_partial_failure() {
     assert_eq!(args[1], "");
     assert_eq!(args[2], "");
     assert!(args.contains(&"INBOX".to_string()));
-    assert!(
-        args.contains(&"<deal-1@deals.example>".to_string())
-            || args.contains(&"<deal-2@deals.example>".to_string())
-    );
+    assert!(!args.iter().any(|a| a.contains("@deals.example")));
 }
 
 #[test]
@@ -662,4 +658,191 @@ fn compile_script(script: &str) {
         .status()
         .expect("osacompile should exist on macOS");
     assert!(status.success(), "osacompile failed for AppleScript");
+}
+
+struct PanicRunner;
+impl ScriptRunner for PanicRunner {
+    fn run(&self, _script: &str, _args: &[String]) -> anyhow::Result<String> {
+        panic!("osascript should not run");
+    }
+}
+
+fn seeded() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    modern_schema(&conn);
+    seed_modern(&conn);
+    conn
+}
+
+#[test]
+fn empty_sender_filters_are_rejected() {
+    let conn = seeded();
+    for value in ["", "   "] {
+        let mut req = write_req(WriteAction::Trash, true);
+        req.sender = Some(value.into());
+        req.mailbox = Some("INBOX".into());
+        let err = run_write(&conn, &req, &PanicRunner).unwrap_err();
+        assert!(format!("{err:#}").contains("--sender must not be empty"));
+
+        let mut req = write_req(WriteAction::Trash, true);
+        req.from_exact = Some(value.into());
+        let err = run_write(&conn, &req, &PanicRunner).unwrap_err();
+        assert!(format!("{err:#}").contains("--from-exact must not be empty"));
+
+        let err = list_messages(
+            &conn,
+            &ListOptions {
+                sender: Some(value.into()),
+                ..ListOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--sender must not be empty"));
+    }
+}
+
+#[test]
+fn id_cannot_be_combined_with_sender_filters() {
+    let conn = seeded();
+    let mut req = write_req(WriteAction::Trash, true);
+    req.id = Some("2".into());
+    req.domain = Some("deals.example".into());
+    let err = run_write(&conn, &req, &PanicRunner).unwrap_err();
+    assert!(format!("{err:#}").contains("--id cannot be combined"));
+}
+
+#[test]
+fn move_with_no_matches_returns_empty_result() {
+    let conn = seeded();
+    for apply in [false, true] {
+        let mut req = write_req(WriteAction::Move, apply);
+        req.from_exact = Some("nobody@example.com".into());
+        req.destination = Some("Archive".into());
+        let result = run_write(&conn, &req, &PanicRunner).unwrap();
+        assert_eq!(result.count, 0);
+        assert!(result.matched.is_empty());
+        assert!(result.destinations.is_empty());
+        assert!(result.failed.is_empty());
+    }
+}
+
+#[test]
+fn apply_works_without_rfc_message_id() {
+    let conn = seeded();
+    conn.execute(
+        "UPDATE message_global_data SET message_id_header = NULL",
+        [],
+    )
+    .unwrap();
+    struct ChangeAll;
+    impl ScriptRunner for ChangeAll {
+        fn run(&self, _script: &str, args: &[String]) -> anyhow::Result<String> {
+            Ok(format!("changed {}\n", args.last().unwrap()))
+        }
+    }
+    let mut req = write_req(WriteAction::MarkRead, true);
+    req.id = Some("2".into());
+    let result = run_write(&conn, &req, &ChangeAll).unwrap();
+    assert_eq!(result.changed, vec![2]);
+    assert!(result.failed.is_empty());
+    assert!(result.is_complete_success());
+}
+
+/// Adds `extra` INBOX messages from bulk@bulk.example so an apply spans several batches.
+fn seed_bulk(conn: &Connection, extra: i64) {
+    conn.execute(
+        "INSERT INTO addresses(ROWID, address, comment) VALUES (50, 'bulk@bulk.example', 'Bulk')",
+        [],
+    )
+    .unwrap();
+    for n in 0..extra {
+        conn.execute(
+            "INSERT INTO messages(ROWID, message_id, global_message_id, remote_id, sender, subject_prefix, subject, date_sent, date_received, mailbox, flags, read, flagged, deleted)
+             VALUES (?1, ?1, 0, ?1, 50, '', 1, ?2, ?2, 1, 0, 0, 0, 0)",
+            [1000 + n, 1_736_500_000 + n],
+        )
+        .unwrap();
+    }
+}
+
+/// Reports every rowid as changed for the first `ok_batches` calls, then errors.
+struct FailAfter {
+    ok_batches: usize,
+    calls: std::sync::Mutex<usize>,
+}
+
+impl ScriptRunner for FailAfter {
+    fn run(&self, _script: &str, args: &[String]) -> anyhow::Result<String> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls > self.ok_batches {
+            anyhow::bail!("osascript failed: Mail quit");
+        }
+        // Layout: action, dest account, dest mailbox, group count, then per group
+        // account, mailbox path, message count, rowids.
+        assert_eq!(args[3], "1");
+        let count: usize = args[6].parse().unwrap();
+        assert_eq!(args.len(), 7 + count);
+        Ok(args[7..]
+            .iter()
+            .map(|id| format!("changed {id}\n"))
+            .collect())
+    }
+}
+
+#[test]
+fn later_batch_failure_keeps_earlier_results() {
+    let conn = seeded();
+    seed_bulk(&conn, 250);
+    let runner = FailAfter {
+        ok_batches: 1,
+        calls: std::sync::Mutex::new(0),
+    };
+    let mut req = write_req(WriteAction::Trash, true);
+    req.from_exact = Some("bulk@bulk.example".into());
+    let result = run_write(&conn, &req, &runner).unwrap();
+
+    assert_eq!(
+        *runner.calls.lock().unwrap(),
+        2,
+        "must stop after the failed batch"
+    );
+    assert_eq!(result.count, 250);
+    assert_eq!(result.changed.len(), 100);
+    assert_eq!(result.failed.len(), 150);
+    assert!(!result.is_complete_success());
+    let unknown = result
+        .failed
+        .iter()
+        .filter(|f| f.reason.as_deref().is_some_and(|r| r.contains("Mail quit")))
+        .count();
+    let not_attempted = result
+        .failed
+        .iter()
+        .filter(|f| {
+            f.reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("not attempted"))
+        })
+        .count();
+    assert_eq!((unknown, not_attempted), (100, 50));
+    assert!(result
+        .changed
+        .iter()
+        .all(|id| !result.failed.iter().any(|f| f.id == *id)));
+}
+
+#[test]
+fn first_batch_failure_is_returned_as_an_error() {
+    let conn = seeded();
+    seed_bulk(&conn, 250);
+    let runner = FailAfter {
+        ok_batches: 0,
+        calls: std::sync::Mutex::new(0),
+    };
+    let mut req = write_req(WriteAction::Trash, true);
+    req.from_exact = Some("bulk@bulk.example".into());
+    let err = run_write(&conn, &req, &runner).unwrap_err();
+    assert!(format!("{err:#}").contains("Mail quit"));
+    assert_eq!(*runner.calls.lock().unwrap(), 1);
 }

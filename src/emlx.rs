@@ -220,50 +220,115 @@ fn truncate(text: &str) -> (Option<String>, bool) {
     }
 }
 
+/// Block-level tags; emit a separator so adjacent text is not joined.
+const BREAKING_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "caption",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "li",
+    "main",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "ul",
+];
+
 fn strip_html(html: &str) -> String {
     let stripped = drop_blocks(&drop_blocks(html, "script"), "style");
     let stripped = drop_blocks(&stripped, "head");
     let mut out = String::with_capacity(stripped.len());
-    let mut in_tag = false;
+    let mut tag: Option<String> = None;
     for ch in stripped.chars() {
-        if ch == '<' {
-            in_tag = true;
-            continue;
-        }
-        if ch == '>' && in_tag {
-            in_tag = false;
-            continue;
-        }
-        if !in_tag {
-            out.push(ch);
+        match (&mut tag, ch) {
+            (None, '<') => tag = Some(String::new()),
+            (None, _) => out.push(ch),
+            (Some(inner), '>') => {
+                if is_breaking_tag(inner) {
+                    out.push('\n');
+                }
+                tag = None;
+            }
+            (Some(inner), _) => inner.push(ch),
         }
     }
     collapse_ws(&decode_entities(&out))
 }
 
+fn is_breaking_tag(inner: &str) -> bool {
+    let name: String = inner
+        .trim_start()
+        .trim_start_matches('/')
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    BREAKING_TAGS.contains(&name.as_str())
+}
+
+/// Index of `pattern` (e.g. `<head` or `</head`) at or after `from`, matching a whole tag name so `<head` does not match `<header>`.
+fn find_tag(lower: &str, from: usize, pattern: &str) -> Option<usize> {
+    let mut at = from;
+    while let Some(rel) = lower[at..].find(pattern) {
+        let start = at + rel;
+        let end = start + pattern.len();
+        match lower.as_bytes().get(end) {
+            None => return Some(start),
+            Some(b) if *b == b'>' || *b == b'/' || b.is_ascii_whitespace() => return Some(start),
+            Some(_) => at = end,
+        }
+    }
+    None
+}
+
+/// Removes every `<tag>...</tag>` block, including its content.
+/// Unclosed `script`/`style` swallow the rest of the document. Unclosed `head`
+/// ends at `<body`, or at the end of the opening tag if there is no body.
 fn drop_blocks(input: &str, tag: &str) -> String {
     let lower = input.to_ascii_lowercase();
     let open = format!("<{tag}");
     let close = format!("</{tag}");
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
-    while i < input.len() {
-        if let Some(rel) = lower[i..].find(&open) {
-            let start = i + rel;
-            out.push_str(&input[i..start]);
-            let after_open = start + open.len();
-            if let Some(close_rel) = lower[after_open..].find(&close) {
-                let close_at = after_open + close_rel;
-                if let Some(gt) = input[close_at..].find('>') {
-                    i = close_at + gt + 1;
-                    continue;
-                }
-            }
-            break;
-        }
-        out.push_str(&input[i..]);
-        break;
+    while let Some(start) = find_tag(&lower, i, &open) {
+        out.push_str(&input[i..start]);
+        let after_open = start + open.len();
+        let closed = find_tag(&lower, after_open, &close)
+            .and_then(|close_at| input[close_at..].find('>').map(|gt| close_at + gt + 1));
+        i = match closed {
+            Some(next) => next,
+            None if tag == "head" => find_tag(&lower, after_open, "<body")
+                .or_else(|| input[after_open..].find('>').map(|gt| after_open + gt + 1))
+                .unwrap_or(input.len()),
+            None => input.len(),
+        };
     }
+    out.push_str(&input[i..]);
     out
 }
 
@@ -406,6 +471,53 @@ mod tests {
         );
         let parsed = parse_rfc822(rfc.as_bytes()).unwrap();
         assert_eq!(parsed.body.as_deref(), Some("Hello world é é"));
+    }
+
+    #[test]
+    fn strip_html_separates_block_level_text() {
+        assert_eq!(
+            strip_html("<p>Hello</p><p>World</p><table><tr><td>Total</td><td>$5</td></tr></table>"),
+            "Hello World Total $5"
+        );
+        assert_eq!(
+            strip_html("one<br>two<BR/>three<div>four</div>five"),
+            "one two three four five"
+        );
+        // Inline tags must not split a word.
+        assert_eq!(
+            strip_html("<p>Hel<b>lo</b> <a href=\"x\">wor</a>ld</p>"),
+            "Hello world"
+        );
+    }
+
+    #[test]
+    fn drop_blocks_matches_whole_tag_names_only() {
+        assert_eq!(
+            strip_html(
+                "<html><head></head><body><header>Your order shipped</header><p>Details</p></body></html>"
+            ),
+            "Your order shipped Details"
+        );
+        assert_eq!(
+            drop_blocks("<header>keep</header><HEAD lang=en>drop</HEAD >x", "head"),
+            "<header>keep</header>x"
+        );
+        assert_eq!(
+            drop_blocks("a<style>p{}</style>b<styles>c</styles>", "style"),
+            "ab<styles>c</styles>"
+        );
+    }
+
+    #[test]
+    fn unclosed_head_keeps_the_body() {
+        assert_eq!(
+            strip_html("<html><head><meta charset=utf-8><body><p>Hello</p></body></html>"),
+            "Hello"
+        );
+        assert_eq!(strip_html("<head><p>Hello</p>"), "Hello");
+        // Unclosed script/style swallow the rest, as in a browser.
+        assert_eq!(strip_html("<p>Hi</p><script>ignored()"), "Hi");
+        assert_eq!(strip_html("<p>Hi</p><style>p{color:red}"), "Hi");
     }
 
     #[test]

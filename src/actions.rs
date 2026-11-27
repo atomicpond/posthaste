@@ -8,8 +8,6 @@ use serde::Serialize;
 use crate::db::{
     messages_for_write, resolve_move_destination, skip_reason, Message, ResolvedDestination,
 };
-use crate::paths::{envelope_version_root, find_emlx};
-use crate::schema::header_variants;
 
 pub const APPLY_BATCH_SIZE: usize = 100;
 pub const DEFAULT_MAX: usize = 500;
@@ -38,7 +36,7 @@ on processArgs(argv)
       if acc is missing value then
         repeat msgCount times
           set rowId to item idx of argv
-          set idx to idx + 2
+          set idx to idx + 1
           set outText to outText & "failed " & rowId & " account not found" & linefeed
         end repeat
       else
@@ -46,7 +44,7 @@ on processArgs(argv)
         if mb is missing value then
           repeat msgCount times
             set rowId to item idx of argv
-            set idx to idx + 2
+            set idx to idx + 1
             set outText to outText & "failed " & rowId & " mailbox not found" & linefeed
           end repeat
         else
@@ -58,11 +56,15 @@ on processArgs(argv)
               if looked is not missing value then set destAcc to looked
             end if
             set destBox to my mailboxFromPath(destAcc, destMailbox)
+          else if actionName is "trash" then
+            set destBox to my childMailboxOf(acc, "Trash")
+          else if actionName is "junk" then
+            set destBox to my childMailboxOf(acc, "Junk")
           end if
+          set needsDest to (actionName is "move" or actionName is "trash" or actionName is "junk")
           repeat msgCount times
             set rowId to item idx of argv
-            set mid to item (idx + 1) of argv
-            set idx to idx + 2
+            set idx to idx + 1
             set theMsg to my findMessage(mb, rowId)
             if theMsg is missing value then
               set outText to outText & "failed " & rowId & " not found in Mail" & linefeed
@@ -70,6 +72,8 @@ on processArgs(argv)
               set outText to outText & "skipped " & rowId & " already in Trash" & linefeed
             else if actionName is "junk" and my isJunkMailbox(mb) then
               set outText to outText & "skipped " & rowId & " already in Junk" & linefeed
+            else if needsDest and destBox is missing value then
+              set outText to outText & "failed " & rowId & " destination mailbox not found" & linefeed
             else
               try
                 if actionName is "mark-read" then
@@ -77,13 +81,11 @@ on processArgs(argv)
                 else if actionName is "mark-unread" then
                   set read status of theMsg to false
                 else if actionName is "trash" then
-                  set trashBox to trash mailbox of acc
-                  move theMsg to trashBox
+                  move theMsg to destBox
                 else if actionName is "junk" then
                   set junk mail status of theMsg to true
-                  move theMsg to (junk mailbox of acc)
+                  move theMsg to destBox
                 else if actionName is "move" then
-                  if destBox is missing value then error "destination mailbox not found"
                   move theMsg to destBox
                 else
                   error "unknown action"
@@ -374,7 +376,6 @@ pub struct WriteRequest {
     pub destination: Option<String>,
     pub apply: bool,
     pub max: usize,
-    pub db_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -483,7 +484,7 @@ pub fn run_write<R: ScriptRunner>(
         }
     }
 
-    let destinations = if request.action == WriteAction::Move {
+    let destinations = if request.action == WriteAction::Move && !matched.is_empty() {
         if let Some(to) = &request.destination {
             let resolved = resolve_move_destination(conn, &matched, to)?;
             if resolved.is_empty() {
@@ -538,15 +539,35 @@ pub fn run_write<R: ScriptRunner>(
         });
     }
 
-    let (prepared, mut failed) = prepare_apply_messages(&matched, request.db_path.as_deref())?;
+    let (prepared, mut failed) = prepare_apply_messages(&matched);
     let mut changed = Vec::new();
-    for chunk in prepared.chunks(APPLY_BATCH_SIZE) {
+    let mut chunks = prepared.chunks(APPLY_BATCH_SIZE);
+    let mut first = true;
+    while let Some(chunk) = chunks.next() {
         let args = apply_args(
             request.action,
             destination_path.as_ref().map(|d| d.path.as_str()),
             chunk,
         );
-        let output = runner.run(MAIL_ACTION_SCRIPT, &args)?;
+        let output = match runner.run(MAIL_ACTION_SCRIPT, &args) {
+            Ok(output) => output,
+            // First batch: nothing has changed, so return the raw error.
+            Err(err) if first => return Err(err),
+            // Later batch: keep earlier outcomes; mark this batch unknown and the rest not attempted.
+            Err(err) => {
+                let reason = format!("batch failed, outcome unknown: {err:#}");
+                failed.extend(chunk.iter().map(|item| ItemOutcome {
+                    id: item.rowid,
+                    reason: Some(reason.clone()),
+                }));
+                failed.extend(chunks.flatten().map(|item| ItemOutcome {
+                    id: item.rowid,
+                    reason: Some("not attempted: an earlier batch failed".to_string()),
+                }));
+                break;
+            }
+        };
+        first = false;
         let parsed = parse_apply_output(&output);
         changed.extend(parsed.changed);
         failed.extend(parsed.failed);
@@ -580,13 +601,9 @@ struct ApplyMessage {
     rowid: i64,
     account: String,
     mailbox_path: String,
-    message_id_header: String,
 }
 
-fn prepare_apply_messages(
-    matched: &[Message],
-    db_path: Option<&std::path::Path>,
-) -> Result<(Vec<ApplyMessage>, Vec<ItemOutcome>)> {
+fn prepare_apply_messages(matched: &[Message]) -> (Vec<ApplyMessage>, Vec<ItemOutcome>) {
     let mut prepared = Vec::with_capacity(matched.len());
     let mut failed = Vec::new();
     for message in matched {
@@ -604,33 +621,13 @@ fn prepare_apply_messages(
             });
             continue;
         };
-        let header = message
-            .message_id_header
-            .clone()
-            .or_else(|| header_from_emlx(message, db_path));
-        let Some(header) = header else {
-            failed.push(ItemOutcome {
-                id: message.id,
-                reason: Some("no RFC Message-ID".to_string()),
-            });
-            continue;
-        };
         prepared.push(ApplyMessage {
             rowid: message.id,
             account,
             mailbox_path,
-            message_id_header: header,
         });
     }
-    Ok((prepared, failed))
-}
-
-fn header_from_emlx(message: &Message, db_path: Option<&std::path::Path>) -> Option<String> {
-    let db_path = db_path?;
-    let root = envelope_version_root(db_path)?;
-    let mailbox = message.mailbox.as_deref()?;
-    let path = find_emlx(&root, message.id, mailbox).ok().flatten()?;
-    crate::emlx::parse_emlx_file(&path).ok()?.message_id_header
+    (prepared, failed)
 }
 
 fn apply_args(
@@ -662,11 +659,6 @@ fn apply_args(
         args.push(items.len().to_string());
         for item in items {
             args.push(item.rowid.to_string());
-            let mid = header_variants(&item.message_id_header)
-                .into_iter()
-                .find(|v| v.starts_with('<'))
-                .unwrap_or_else(|| item.message_id_header.clone());
-            args.push(mid);
         }
     }
     args
@@ -736,13 +728,11 @@ mod tests {
                 rowid: 1,
                 account: "am@imap.mail.me.com".into(),
                 mailbox_path: "INBOX".into(),
-                message_id_header: "<a@example.com>".into(),
             },
             ApplyMessage {
                 rowid: 2,
                 account: "am@imap.mail.me.com".into(),
                 mailbox_path: "INBOX".into(),
-                message_id_header: "<b@example.com>".into(),
             },
         ];
         let args = apply_args(WriteAction::Junk, None, &chunk);
@@ -757,15 +747,27 @@ mod tests {
                 "INBOX",
                 "2",
                 "1",
-                "<a@example.com>",
                 "2",
-                "<b@example.com>",
             ]
         );
         assert!(MAIL_ACTION_SCRIPT.contains("on run argv"));
         assert!(MAIL_ACTION_SCRIPT.contains("with timeout of 3600 seconds"));
         assert!(!MAIL_ACTION_SCRIPT.contains("delete theMsg"));
         assert!(MAIL_ACTION_SCRIPT.contains("junk mail status of theMsg to true"));
+        // Accounts have no `trash mailbox` / `junk mailbox` property (error -1728).
+        assert!(!MAIL_ACTION_SCRIPT.contains("trash mailbox of acc"));
+        assert!(!MAIL_ACTION_SCRIPT.contains("junk mailbox of acc"));
+        assert!(MAIL_ACTION_SCRIPT.contains("my childMailboxOf(acc, \"Trash\")"));
+        assert!(MAIL_ACTION_SCRIPT.contains("my childMailboxOf(acc, \"Junk\")"));
+        // The destination check must come before any change to the message.
+        let guard = MAIL_ACTION_SCRIPT
+            .find("needsDest and destBox is missing value")
+            .unwrap();
+        let mutate = MAIL_ACTION_SCRIPT
+            .find("set junk mail status of theMsg to true")
+            .unwrap();
+        assert!(guard < mutate);
+        assert!(!MAIL_ACTION_SCRIPT.contains("set mid to"));
         assert!(MAIL_ACTION_SCRIPT.contains("id of acc as text"));
         assert!(MAIL_ACTION_SCRIPT.contains("first message of mb whose id is"));
         assert!(!MAIL_ACTION_SCRIPT.contains("whose message id is"));
